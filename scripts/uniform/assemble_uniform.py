@@ -724,6 +724,20 @@ def main() -> int:
                     raise ValueError(f'{tag}: new review exclusions differ from the cell decisions')
                 trial = trial.copy()
                 trial.loc[newly_excluded, ['label','excluded_reason']] = base.loc[newly_excluded, ['label','excluded_reason']]
+            singles_path = identity_dir.parent / 'single_class_changes.csv'
+            if singles_path.is_file():
+                # Owner, 2026-11-24: every analysed EndocrineSingle cell takes Beta, Alpha, Delta or CHGA+
+                # hormone-negative (single_endocrine_classes.py). Only the listed Single cells may differ from the
+                # run, only to one of those four, and their former exclusions are compared as the run had them.
+                changes = pd.read_csv(singles_path)
+                changes = changes[changes['image'] == tag]
+                at = trial['object_id'].isin(changes['object_id'])
+                if (at.sum() != len(changes) or not base.loc[at, 'start_class'].eq('EndocrineSingle').all()
+                        or not trial.loc[at, 'label'].isin(NAMED_ENDOCRINE).all()):
+                    raise ValueError(f'{tag}: Single class changes outside EndocrineSingle or the four endocrine types')
+                trial = trial.copy()
+                trial.loc[at, ['label', 'excluded_reason']] = base.loc[at, ['label', 'excluded_reason']].to_numpy()
+                terminal_policy = {**terminal_policy, 'single_class_changes': str(singles_path)}
             same_exclusions = base.pop('label').eq('Excluded').equals(trial.pop('label').eq('Excluded'))
             if not same_exclusions or base.object_id.duplicated().any() or not base.equals(trial):
                 raise ValueError(f'{tag}: review UUIDs, start classes or exclusions differ from the run')
@@ -826,7 +840,7 @@ def main() -> int:
     census = pd.DataFrame([results[t]['census'] for t in order])
     census.to_csv(out / 'census.csv', index=False)
     # Per-donor counts of every endocrine object class: the only place Singles enter the app.
-    by_donor = census[['case_id', 'tissue_area_mm2', 'islets', 'clusters', 'singles', 'singles_excluded']
+    by_donor = census[['case_id', 'tissue_area_mm2', 'islets', 'clusters', 'singles', 'singles_analysed', 'singles_excluded']
                       + ['singles_' + safe(l) for l in ENDOCRINE]].copy()
     by_donor.insert(1, 'donor_status', [donor_fields(donors, r['case_id'])['Donor Status'] for r in rows])
     for k in ('islets', 'clusters', 'singles'):

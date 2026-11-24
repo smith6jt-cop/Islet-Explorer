@@ -13,11 +13,36 @@ OBJECT_COUNT_MEASURES <- c(
   "Singles (count)" = "singles",
   "Singles by cell type (count)" = "singles_by_type")
 
-# The Single's one cell: its typed label, Excluded (strongest hormone under 2x the next), or not analyzed (no nucleus;
-# computed in load_object_counts()). A Single's cell is never left as Endocrine without a subtype.
+# Singles are counted from their analysed cell only, as every other count in the app is: a Single whose cell fails the
+# geometry QC (no nucleus, a nucleus filling the cell, a duplicate, too small or not solid) or is Excluded (strongest
+# hormone under 2x the next) is in no count, density or type (owner, 2026-11-24). The Singles come from the endocrine
+# classifier, so each analysed cell is one of the four endocrine types; the root's singles_analysed must equal their
+# sum, and a root that cannot show this has no Singles measures.
 SINGLE_TYPE_COLUMNS <- c("Beta cell" = "singles_Beta_cell", "Alpha cell" = "singles_Alpha_cell",
-                         "Delta cell" = "singles_Delta_cell", "Excluded (hormone unresolved)" = "singles_excluded",
-                         "Not analyzed (no nucleus)" = "singles_not_analysed")
+                         "Delta cell" = "singles_Delta_cell",
+                         "CHGA+ hormone-negative" = "singles_CHGAplus_hormone-negative")
+SINGLE_TYPE_COLORS <- c("#1f77b4", "#d62728", "#2ca02c", "#ff7f0e")
+SINGLE_MEASURES <- c("singles", "singles_per_mm2", "singles_by_type")
+
+#' Restrict the Singles columns to analysed Singles. Returns the rows with `singles` = singles_analysed and its
+#' density recomputed, or with every Singles column NA (and attr "singles_unavailable") when the root lacks
+#' singles_analysed or its analysed Singles are not all one of the four endocrine types.
+analysed_singles <- function(d) {
+  typed <- rowSums(d[, intersect(SINGLE_TYPE_COLUMNS, names(d)), drop = FALSE])
+  ok <- "singles_analysed" %in% names(d) && all(SINGLE_TYPE_COLUMNS %in% names(d)) &&
+    isTRUE(all(d$singles_analysed == typed))
+  cols <- intersect(c("singles", "singles_per_mm2", SINGLE_TYPE_COLUMNS, "singles_excluded", "singles_analysed"),
+                    names(d))
+  if (!ok) {
+    d[cols] <- NA_real_
+    attr(d, "singles_unavailable") <- if (!("singles_analysed" %in% names(d))) "no_analysed_count"
+                                      else "untyped_singles"
+    return(d)
+  }
+  d$singles <- d$singles_analysed
+  d$singles_per_mm2 <- d$singles / d$tissue_area_mm2
+  d
+}
 
 load_object_counts <- local({
   cache <- NULL
@@ -29,9 +54,9 @@ load_object_counts <- local({
                   error = function(e) NULL)
     if (is.null(d)) return(NULL)
     d$case_id <- as.character(d$case_id)
-    typed <- c("singles_Beta_cell", "singles_Alpha_cell", "singles_Delta_cell", "singles_Endocrine",
-               "singles_excluded")
-    d$singles_not_analysed <- d$singles - rowSums(d[, intersect(typed, names(d)), drop = FALSE])
+    d <- analysed_singles(d)
+    if (!is.null(attr(d, "singles_unavailable")) && exists("islet_log_event", mode = "function"))
+      islet_log_event("singles_counts_unavailable")
     d$donor_status <- factor(d$donor_status, levels = c("ND", "Aab+", "T1D"))
     cache <<- d
     d
@@ -45,7 +70,10 @@ object_counts_card_ui <- function(ns) {
       card_title_help("Endocrine objects per donor", style = "margin: 0; color: var(--islet-fg);", help = list(
         tags$p("Counts the Islets, Clusters and Singles in each donor's section, as a count or per mm\u00b2 of",
                " tissue, with the donor median per status; Singles by cell type splits each donor's Singles by the",
-               " type of their one cell. It follows the Donor status filter, not the Endocrine objects selector."))),
+               " type of their one cell. Singles are counted by their analysed cell only: as everywhere in the app, a",
+               " cell that fails the cell QC (no nucleus, a nucleus filling the cell, a duplicate, too small) or whose",
+               " strongest hormone is under twice the next is left out of every Singles count and density. It follows",
+               " the Donor status filter, not the Endocrine objects selector."))),
       downloadButton(ns("dl_object_counts"), "CSV", class = "btn-sm btn-outline-secondary",
                      style = "font-size: 11px; padding: 2px 8px;")
     ),
@@ -58,14 +86,16 @@ object_counts_card_ui <- function(ns) {
 object_counts_plot <- function(d, measure, colors) {
   fonts <- plotly_islet_fonts()
   label <- names(OBJECT_COUNT_MEASURES)[match(measure, OBJECT_COUNT_MEASURES)]
+  if (measure %in% SINGLE_MEASURES && !is.null(attr(d, "singles_unavailable")))
+    return(plotly_islet_empty("Singles counts are unavailable for this data release"))
   if (identical(measure, "singles_by_type")) {
     d <- d[order(d$donor_status, d$case_id), , drop = FALSE]
     donors <- sprintf("%s (%s)", d$case_id, d$donor_status)
     p <- plotly::plot_ly()
-    pal <- c("#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#7f7f7f")
     for (i in seq_along(SINGLE_TYPE_COLUMNS)) {
+      if (!(SINGLE_TYPE_COLUMNS[i] %in% names(d))) next
       p <- plotly::add_bars(p, x = donors, y = d[[SINGLE_TYPE_COLUMNS[i]]], name = phenotype_text(names(SINGLE_TYPE_COLUMNS)[i]),
-                            marker = list(color = pal[i]),
+                            marker = list(color = SINGLE_TYPE_COLORS[i]),
                             hovertemplate = paste0("%{x}<br>", phenotype_text(names(SINGLE_TYPE_COLUMNS)[i]), ": %{y}<extra></extra>"))
     }
     p <- plotly::layout(p, barmode = "stack",

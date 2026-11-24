@@ -501,30 +501,77 @@ plot_clinical_figure <- function(rows, clinical, clinical_label, ylab, name, sta
                    filename_root = "plot_against_clinical")
 }
 
-#' Density against diameter: contour lines of each donor status's object density in (diameter, measure), each status
-#' normalized to its own objects, where the scatter's points pile up.
+#' Density against diameter: for each donor status, a Gaussian kernel density of its objects in (diameter, measure),
+#' estimated on one grid shared by every status, drawn as the contours enclosing 25, 50, 75 and 90 % of that status's
+#' objects (highest-density regions), so each status is scaled to its own objects and the levels mean the same in
+#' every status. Both axes span the objects (the 99 % fit when Axis range asks for it); the measure is estimated on
+#' the pseudo-log scale and the diameter on log10 when those axes are logarithmic.
+PLOT_DENSITY_LEVELS <- c(0.25, 0.5, 0.75, 0.9)
+
+#' Normal-reference bandwidth from the standard deviation (Scott's rule), as a kernel standard deviation, floored at
+#' 2 % of the values' span. Not the IQR-based form: most measures here are mostly zero and, in small objects, take only
+#' a few values (1/2, 1/3, ...), where the IQR collapses and the density breaks into one blob per value.
+plot_kde_bandwidth <- function(v) {
+  span <- diff(range(v))
+  s <- stats::sd(v)
+  h <- if (is.finite(s) && s > 0) 1.06 * s * length(v)^(-1 / 5) else 0
+  max(h, 0.02 * span, if (span == 0) max(abs(v), 1) * 0.05 else 0)
+}
+
+#' A 2-D Gaussian kernel density of (x, y) on the grid gx by gy, and the density levels that enclose `levels` of the
+#' points (each point's density read at its own location).
+plot_kde2d_hdr <- function(x, y, gx, gy, levels = PLOT_DENSITY_LEVELS) {
+  hx <- plot_kde_bandwidth(x); hy <- plot_kde_bandwidth(y)
+  ax <- stats::dnorm(outer(gx, x, "-") / hx) / hx
+  ay <- stats::dnorm(outer(gy, y, "-") / hy) / hy
+  z <- ax %*% t(ay) / length(x)
+  at <- numeric(length(x))
+  for (k in split(seq_along(x), ceiling(seq_along(x) / 2000))) {
+    at[k] <- rowSums((stats::dnorm(outer(x[k], x, "-") / hx) / hx) *
+                     (stats::dnorm(outer(y[k], y, "-") / hy) / hy)) / length(x)
+  }
+  list(z = z, thresholds = stats::quantile(at, 1 - levels, names = FALSE, type = 7))
+}
+
 plot_density_figure <- function(rows, ylab, name, status_cols, log_scale = FALSE, log_x = FALSE, clip = FALSE) {
-  rows <- rows[is.finite(rows$value) & is.finite(rows$islet_diam_um), , drop = FALSE]
+  rows <- rows[is.finite(rows$value) & is.finite(rows$islet_diam_um) & (!log_x | rows$islet_diam_um > 0), ,
+               drop = FALSE]
   if (nrow(rows) < 10) return(plotly_islet_empty("Too few objects for a density"))
   tf <- if (log_scale) plot_pseudo_log else identity
+  tx <- if (log_x) log10 else identity
+  bx <- if (log_x) function(v) 10^v else identity
+  x_all <- tx(rows$islet_diam_um); y_all <- tf(rows$value)
+  x_up <- if (clip && !log_x) plot_axis_upper(rows$islet_diam_um) else NULL
+  y_up <- if (clip && !log_scale) plot_axis_upper(rows$value) else NULL
+  xl <- c(min(x_all), if (is.null(x_up)) max(x_all) else tx(x_up))
+  yl <- c(min(y_all), if (is.null(y_up)) max(y_all) else y_up)
+  if (diff(xl) <= 0 || diff(yl) <= 0) return(plotly_islet_empty("Too little spread for a density"))
+  gx <- seq(xl[1], xl[2], length.out = 120); gy <- seq(yl[1], yl[2], length.out = 120)
+  widths <- seq(1, 2.6, length.out = length(PLOT_DENSITY_LEVELS))[order(PLOT_DENSITY_LEVELS, decreasing = TRUE)]
   p <- plotly::plot_ly()
   for (s in intersect(PLOT_STATUS_LEVELS, rows$donor_status)) {
-    r <- rows[rows$donor_status == s, , drop = FALSE]
+    k <- rows$donor_status == s
+    if (sum(k) < 10) next
     col <- unname(status_cols[s])
-    p <- plotly::add_trace(p, type = "histogram2dcontour", x = r$islet_diam_um, y = tf(r$value),
-                           histnorm = "probability", ncontours = 8, name = paste0(s, " (", nrow(r), " objects)"),
-                           contours = list(coloring = "lines", showlabels = FALSE),
-                           colorscale = list(c(0, col), c(1, col)), showscale = FALSE,
-                           line = list(width = 1.6), showlegend = TRUE, hoverinfo = "name")
+    est <- plot_kde2d_hdr(x_all[k], y_all[k], gx, gy)
+    first <- TRUE
+    for (i in seq_along(PLOT_DENSITY_LEVELS)) {
+      for (cl in grDevices::contourLines(gx, gy, est$z, levels = est$thresholds[i])) {
+        lab <- sprintf("%s: %d%% of %d objects", s, round(100 * PLOT_DENSITY_LEVELS[i]), sum(k))
+        p <- plotly::add_trace(p, type = "scatter", mode = "lines", x = bx(cl$x), y = cl$y,
+                               name = paste0(s, " (", sum(k), " objects)"), legendgroup = s, showlegend = first,
+                               line = list(color = col, width = widths[i]), text = lab, hoverinfo = "text")
+        first <- FALSE
+      }
+    }
   }
-  yaxis <- list(title = list(text = ylab))
+  yaxis <- list(title = list(text = ylab), range = yl + c(-0.02, 0.02) * diff(yl))
   if (log_scale) yaxis <- c(yaxis, plot_pseudo_log_axis(rows$value))
-  upper <- if (clip && !log_scale) plot_axis_upper(rows$value) else NULL
-  if (!is.null(upper)) yaxis$range <- plot_axis_range(rows$value, upper)
+  xaxis <- list(title = list(text = "Islet diameter (\u00b5m)"), type = if (log_x) "log" else "linear",
+                range = xl + c(-0.02, 0.02) * diff(xl))
   plot_type_layout(p, paste0(name, ": density against diameter"),
-                   "Contours of each donor status's objects, each status normalized to its own count",
-                   xaxis = list(title = list(text = "Islet diameter (\u00b5m)"), type = if (log_x) "log" else "linear"),
-                   yaxis = yaxis, filename_root = "plot_density")
+                   "Contours enclosing 25, 50, 75 and 90 % of each status's objects (thickest: 25 %)",
+                   xaxis = xaxis, yaxis = yaxis, filename_root = "plot_density")
 }
 
 #' Help paragraphs for the plot cards: what each plot type shows.
@@ -559,8 +606,10 @@ plot_types_help <- function() {
                   " as diagnosed during their terminal admission, duration 0, and one at 7 months), and the two donors",
                   " whose HbA1c nPOD records as 0 were not measured."),
     shiny::tags$p(shiny::tags$strong("Density against diameter."),
-                  " Contour lines of each donor status's objects in diameter and measure, each status normalized to",
-                  " its own count, for where the scatter's points pile up."),
+                  " For each donor status, a smoothed (Gaussian kernel) density of its objects in diameter and",
+                  " measure, drawn as the contours that enclose 25, 50, 75 and 90 % of that status's objects (thickest:",
+                  " 25 %), so every status is scaled to its own objects. With Fit 99% of objects both axes end at the",
+                  " 99 % fit; with log axes the density is estimated on the log scales."),
     shiny::tags$p(shiny::tags$strong("Axis range."),
                   " With Fit 99% of objects (View controls, the default), an axis that a few extreme objects would",
                   " stretch ends just above the 99th percentile, and those objects are drawn as open triangles at its",

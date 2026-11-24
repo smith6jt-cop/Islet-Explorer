@@ -1077,7 +1077,9 @@ plot_server <- function(id, prepared, selected_islet, active_tab = reactive("Plo
     object_counts_data <- reactive({
       d <- load_object_counts()
       if (is.null(d)) return(NULL)
-      d[d$donor_status %in% validated_groups(), , drop = FALSE]
+      out <- d[d$donor_status %in% validated_groups(), , drop = FALSE]
+      attr(out, "singles_unavailable") <- attr(d, "singles_unavailable")
+      out
     })
 
     output$object_counts_plot <- renderPlotly({
@@ -1095,7 +1097,7 @@ plot_server <- function(id, prepared, selected_islet, active_tab = reactive("Plo
           paste("Donor status:", paste(validated_groups(), collapse = ", ")),
           "Islet: >= 2 whole cells and >= 35 um; Cluster: >= 2 cells, smaller; Single: one endocrine cell",
           "Singles are counted only; they are not analysis objects",
-          "singles_excluded: the Single's strongest hormone is under twice the next; singles_not_analyzed: it has no nucleus",
+          "singles, singles_per_mm2, singles_<type>: Singles whose cell is analysed (passes the cell QC and is not Excluded); each is one of the four endocrine types",
           "*_per_mm2: objects per mm2 of the section's tissue outline",
           paste("Rows:", if (is.null(d)) 0 else nrow(d), "donors")))
       }

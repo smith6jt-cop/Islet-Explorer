@@ -336,3 +336,33 @@ test_that("a measure nonzero in under 1% of objects is not offered", {
   expect_null(choices[["Peri-Islet — Phenotype Proportions"]])
   expect_equal(unname(choices[["Core+Peri — Phenotype Proportions"]]), "combined_prop_Beta_cell")
 })
+
+# Density against diameter (owner, 2026-11-24: the 2-D histogram contours were "poorly constructed" and "not scaled
+# properly"): kernel density on one grid per figure, contours at fixed shares of each status's objects.
+test_that("density contours enclose fixed shares of each status and follow the axis fit", {
+  env <- .plot_types_env()
+  set.seed(3)
+  n <- 400
+  rows <- data.frame(donor_status = rep(c("ND", "T1D"), each = n),
+                     islet_diam_um = c(rlnorm(n, 3.5, 0.5), rlnorm(n, 3.2, 0.5)),
+                     value = c(rbinom(n, 1, 0.3) * runif(n, 0, 20), rbinom(n, 1, 0.6) * runif(n, 0, 60)))
+  rows$islet_diam_um[1:3] <- c(2000, 2500, 3000)      # a few huge objects the 99 % fit cuts off
+  est <- env$plot_kde2d_hdr(rows$islet_diam_um[1:n], rows$value[1:n],
+                            seq(0, 200, length.out = 50), seq(0, 20, length.out = 50))
+  expect_true(all(diff(est$thresholds) < 0))           # 25 % is the densest level, 90 % the widest
+  cols <- c(ND = "#3366CC", T1D = "#109618")
+  env$plot_type_layout <- function(p, title, subtitle = NULL, xaxis = list(), yaxis = list(), ...)
+    plotly::layout(p, xaxis = xaxis, yaxis = yaxis)
+  p <- plotly::plotly_build(env$plot_density_figure(rows, "y", "m", cols, clip = TRUE))
+  types <- vapply(p$x$data, function(t) t$type, "")
+  expect_true(all(types == "scatter"))
+  expect_false(any(types == "histogram2dcontour"))
+  shown <- vapply(p$x$data, function(t) isTRUE(t$showlegend), TRUE)
+  expect_equal(sum(shown), 2)
+  xr <- p$x$layout$xaxis$range
+  expect_lt(xr[2], 2000)
+  xs <- unlist(lapply(p$x$data, `[[`, "x"))
+  expect_true(all(xs <= xr[2] & xs >= xr[1]))
+  # mostly-zero, few-valued measures keep a usable bandwidth instead of one blob per value
+  expect_gt(env$plot_kde_bandwidth(c(rep(0, 300), rep(c(50, 100, 33.3), 20))), 1)
+})
