@@ -708,6 +708,11 @@ def main() -> int:
             base = pd.read_parquet(CT.typing_dir(a.run) / 'identity' / f'{tag}.parquet', columns=cols)
             trial = pd.read_parquet(identity_dir / f'{tag}.parquet', columns=cols)
             final_review = (identity_dir.parent / 'terminal_classes.json').is_file()
+            singles_path = identity_dir.parent / 'single_class_changes.csv'
+            changes = pd.read_csv(singles_path) if singles_path.is_file() else None
+            if changes is not None:
+                changes = changes[changes['image'] == tag]
+            single_ids = set(changes['object_id']) if changes is not None else set()
             if final_review:
                 from resolve_tissue_calls import TERMINAL, REASON, CONFLICT
                 policy = json.loads((identity_dir.parent / 'terminal_classes.json').read_text())
@@ -718,19 +723,17 @@ def main() -> int:
                 issued = pd.read_parquet(identity_dir.parent / 'assignments.parquet',
                                          columns=['object_id','destination'], filters=[('image','==',tag)])
                 newly_excluded = ~base.label.eq('Excluded') & trial.label.eq('Excluded')
-                expected = set(issued.loc[issued.destination.eq(CONFLICT), 'object_id'])
+                # A review conflict on a Single cell that single_class_changes.csv later named is no longer Excluded.
+                expected = set(issued.loc[issued.destination.eq(CONFLICT), 'object_id']) - single_ids
                 if (set(trial.loc[newly_excluded, 'object_id']) != expected or
                         not trial.loc[newly_excluded, 'excluded_reason'].eq(REASON).all()):
                     raise ValueError(f'{tag}: new review exclusions differ from the cell decisions')
                 trial = trial.copy()
                 trial.loc[newly_excluded, ['label','excluded_reason']] = base.loc[newly_excluded, ['label','excluded_reason']]
-            singles_path = identity_dir.parent / 'single_class_changes.csv'
-            if singles_path.is_file():
+            if changes is not None:
                 # Owner, 2026-11-24: every analysed EndocrineSingle cell takes Beta, Alpha, Delta or CHGA+
                 # hormone-negative (single_endocrine_classes.py). Only the listed Single cells may differ from the
                 # run, only to one of those four, and their former exclusions are compared as the run had them.
-                changes = pd.read_csv(singles_path)
-                changes = changes[changes['image'] == tag]
                 at = trial['object_id'].isin(changes['object_id'])
                 if (at.sum() != len(changes) or not base.loc[at, 'start_class'].eq('EndocrineSingle').all()
                         or not trial.loc[at, 'label'].isin(NAMED_ENDOCRINE).all()):
