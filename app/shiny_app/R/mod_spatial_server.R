@@ -1300,7 +1300,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
                        " T Cell CD4⁺ cells in a bin are often only a few."),
                 tags$p("Dividing by each donor's own tissue separates gathering at islets from a donor having more",
                        " selected cells everywhere. The All immune cells option retains its original immune definition;",
-                       if (root_has_terminal_review()) " Panel undected counts as a cell of its own. It reads per-cell data, so the Endocrine objects selector does"
+                       if (root_has_terminal_review()) " Panel undetected counts as a cell of its own. It reads per-cell data, so the Endocrine objects selector does"
                        else " Unclassified choices use their specified source populations. It reads per-cell data, so the Endocrine objects selector does",
                        " not apply.")),
               div(style = ctrl_row,
@@ -1376,7 +1376,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
                        " Cell distribution around islets. Download CSV exports the plotted table (density or",
                        " composition) with its settings in a # header."),
                 tags$p(tags$strong("Group by"),
-                       if (root_has_terminal_review()) " Phenotype lists retained cell types, including Panel undected (the endocrine"
+                       if (root_has_terminal_review()) " Phenotype lists retained cell types, including Panel undetected (the endocrine"
                        else " Phenotype lists retained cell types, including the Unclassified family (the endocrine",
                        " and exocrine classes are left out);",
                        " Marker+ lists every panel marker, all 31 being measured in every donor, a cell counting as",

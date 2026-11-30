@@ -66,6 +66,7 @@ test_that("root-bound parent queries include residual source members once withou
 
 test_that("display names put the broad name first, with every marker sign a superscript; values stay ASCII", {
   env <- .label_env()
+  expect_identical(env$phenotype_choices_named("Panel undected"), c("Panel undetected" = "Panel undected"))
   expect_equal(env$phenotype_text(c("CD68+CD163-Macrophage_LGALS3+CD4-", "CHGA+ hormone-negative", "Beta cell",
                                     "CD8a Tcell", "CD4 Tcell", "T cell", "B cell", "Macrophage", "Immune", "Exocrine",
                                     "All macrophages", "SMA+", NA)),
