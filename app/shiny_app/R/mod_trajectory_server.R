@@ -1516,6 +1516,7 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
         return(div(style = "font-size: 11px; color: var(--islet-fg-subtle); padding-top: 6px;",
           if (paga_age_weight() > 0) "Age guidance unavailable for this cohort." else "No layout for this cell-count range."))
       }
+      root <- which(d$is_dpt_root %in% TRUE)
       div(style = paste0("padding: 7px 9px; border-radius: 4px; font-size: 11px;",
                          " line-height: 1.45; color: var(--islet-info-fg); background: var(--islet-info-bg);",
                          " border-left: 3px solid #4477AA;"),
@@ -1523,7 +1524,8 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
                 format(nrow(d), big.mark = ","), attr(d, "n_clusters") %||% NA_integer_,
                 if (identical(attr(d, "layout_key"), "X_draw_graph_fa"))
                   "ForceAtlas2" else sub("^X_draw_graph_", "", attr(d, "layout_key") %||% "")),
-        sprintf("DPT root %s (ND). ", attr(d, "root_islet_id")),
+        if (length(root) == 1L)
+          sprintf("DPT root %s (%s). ", d$islet_id[root], d$donor_status[root]),
         if (isTRUE(attr(d, "layout_age_weight") > 0))
           sprintf("Age guidance %.2f. The Pseudotime color shows the guided score.", attr(d, "layout_age_weight"))
         else "Age guidance 0. The Pseudotime color shows baseline DPT.",
@@ -1638,7 +1640,8 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
                   attr(d, "n_age_donors") %||% NA, attr(d, "n_missing_age_donors") %||% NA,
                   attr(d, "age_min_years") %||% NA, attr(d, "age_max_years") %||% NA,
                   attr(d, "age_direction_fallback") %||% NA),
-          "pseudotime = baseline 56-feature DPT; age_guided_pseudotime = score shifted by donor, which may extend outside 0-1",
+          paste("pseudotime is baseline DPT on the fitted inputs listed above.",
+                "The age_guided_pseudotime column shifts each donor’s scores and may extend outside 0–1."),
           sprintf("Neighbors: cosine, %d NN | Leiden resolution %g | layout %s",
                   15L, 1.0, attr(d, "layout_key") %||% "(n/a)"),
           paste("DPT root:", attr(d, "root_islet_id"), "|", attr(d, "root_method")),
