@@ -20,11 +20,6 @@ SPATIAL_UMAP_COLOR_CHOICES <- list(
   "Clinical" = c("HbA1c (%)" = "HbA1c_percent", "C-peptide (ng/mL)" = "C_peptide_ng_mL",
                  "T1D duration (years)" = "t1d_duration_years", "Admission glucose (mg/dL)" = "admission_glucose_mg_dL",
                  "Peak glucose (mg/dL)" = "peak_glucose_mg_dL"),
-  # From the nPOD export (owner, 2026-10-22; v10 donor_metadata.csv).
-  "Donation and tissue" = c("Cause of death" = "cause_of_death", "Recovery type" = "recovery_type",
-                            "ICU stay (days)" = "ICU_days", "Organ transit time (min)" = "transit_time_min",
-                            "Pancreas weight (g)" = "pancreas_weight_g", "RNA integrity (RIN)" = "RIN",
-                            "Blood group (ABO)" = "ABO_group"),
   "Object" = c("Band immune proportion" = "immune_frac_peri", "Core immune proportion" = "immune_frac_core",
                "Diameter (\u00b5m)" = "islet_diam_um", "Core cells" = "total_cells_core")
 )
@@ -35,6 +30,21 @@ spatial_umap_colour_choices <- function(comp_cols) {
     v %in% comp_cols
   groups <- lapply(SPATIAL_UMAP_COLOR_CHOICES, function(g) g[available(unname(g))])
   groups[lengths(groups) > 0]
+}
+
+# Object names repeat across donors. The filtered composition table carries the
+# selected classes even for objects with no UMAP coordinates or Leiden label.
+spatial_donor_object_keys <- function(comp, donor) {
+  keep <- islet_canonical_donor_id(comp$`Case ID`) %in% islet_canonical_donor_id(donor)
+  keys <- as.character(comp$islet_key[keep])
+  unique(sub("^Islet_Islet_", "Islet_", keys[!is.na(keys) & nzchar(keys)]))
+}
+
+spatial_tissue_cells_for_objects <- function(cells, keys) {
+  cell_keys <- sub("^Islet_Islet_", "Islet_", as.character(cells$islet_name))
+  keep <- cells$cell_region %in% "tissue" |
+    (cells$cell_region %in% c("core", "peri") & cell_keys %in% keys)
+  cells[keep, , drop = FALSE]
 }
 
 # Responsive raster geometry: preserve the map's spatial aspect while using
@@ -98,7 +108,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
                            donor_colors_reactive = reactive(DONOR_COLORS_BRIGHT),
                            selected_islet = reactiveVal(NULL), active_tab = reactive("Spatial"),
                            macrophage_markers = reactiveVal(character(0)),
-                           phenotype_palette_name = reactive("High Contrast")) {
+                           phenotype_palette_name = reactive("High Contrast"), prepared_all = prepared) {
 
   moduleServer(id, function(input, output, session) {
     # The macrophage markers (owner, 2026-10-27) sit under the Macrophage heading of each grouped phenotype list
@@ -174,26 +184,25 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
     })
 
     # ---- Donor selector ----
-    output$donor_selector <- renderUI({
+    tissue_donor_statuses <- reactive({
       donors <- get_available_donors()
-      if (length(donors) == 0) {
+      comp <- prepared_all()$comp
+      idx <- match(islet_canonical_donor_id(donors), islet_canonical_donor_id(comp$`Case ID`))
+      status <- as.character(comp$`Donor Status`)[idx]
+      status[is.na(status)] <- "?"
+      setNames(status, donors)
+    })
+    output$donor_selector <- renderUI({
+      statuses <- tissue_donor_statuses()
+      donors <- names(statuses)
+      if (!length(donors)) {
         return(div(style = "color: var(--islet-fg-subtle); font-style: italic; padding-top: 8px;",
                    "No per-donor tissue data available."))
       }
-      pd <- prepared()
-      # Build friendly labels: imageid (Donor Status)
-      donor_labels <- sapply(donors, function(d) {
-        if (!is.null(pd$comp) && "Donor Status" %in% colnames(pd$comp) &&
-            "Case ID" %in% colnames(pd$comp)) {
-          ds_match <- pd$comp$`Donor Status`[pd$comp$`Case ID` == as.integer(d)]
-          ds <- if (length(ds_match) > 0) ds_match[1] else "?"
-          paste0(d, " (", ds, ")")
-        } else {
-          d
-        }
-      })
-      choices <- setNames(donors, donor_labels)
-      selectInput(ns("donor"), "Donor", choices = choices, selected = donors[1], width = "100%")
+      choices <- setNames(donors, paste0(donors, " (", statuses, ")"))
+      current <- isolate(input$donor)
+      selectInput(ns("donor"), "Donor", choices = choices,
+                  selected = if (length(current) && current %in% donors) current else donors[1], width = "100%")
     })
 
     # Browser input is accepted only when it is one of the donor partitions
@@ -209,8 +218,8 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
 
     # ---- Leiden resolution selector ----
     output$leiden_res_selector <- renderUI({
-      if (!has_leiden()) return(NULL)
-      nbr <- get_nbr_columns(colnames(prepared()$comp))
+      nbr <- get_nbr_columns(colnames(prepared_all()$comp))
+      if (!length(nbr$leiden)) return(NULL)
       # Available resolutions (e.g., leiden_0.3 -> "0.3")
       res_labels <- gsub("^leiden_", "", nbr$leiden)
       choices <- setNames(nbr$leiden, res_labels)
@@ -218,28 +227,26 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
                   choices = choices, selected = nbr$leiden[2] %||% nbr$leiden[1])
     })
 
+    selected_tissue_keys <- reactive({
+      spatial_donor_object_keys(prepared()$comp, req(selected_donor()))
+    })
+
     # ---- Donor cells reactive (load tissue CSV for selected donor) ----
     donor_cells <- reactive({
       donor_id <- selected_donor()
       req(donor_id)
       cells <- load_donor_tissue(donor_id)
+      if (is.null(cells)) return(NULL)
+      cells <- spatial_tissue_cells_for_objects(cells, selected_tissue_keys())
       # macrophages merged for the checked markers (owner, 2026-10-27)
-      if (!is.null(cells) && "phenotype" %in% names(cells))
+      if ("phenotype" %in% names(cells))
         cells$phenotype <- phenotype_collapse(cells$phenotype, macrophage_markers())
       cells
     })
 
     # ---- Donor status for selected donor ----
     donor_status <- reactive({
-      donor_id <- selected_donor()
-      req(donor_id)
-      pd <- prepared()
-      if (!is.null(pd$comp) && "Donor Status" %in% colnames(pd$comp) &&
-          "Case ID" %in% colnames(pd$comp)) {
-        ds <- pd$comp$`Donor Status`[pd$comp$`Case ID` == as.integer(donor_id)]
-        if (length(ds) > 0) return(ds[1])
-      }
-      "?"
+      unname(tissue_donor_statuses()[req(selected_donor())])
     })
 
     # Leiden mapping for tissue scatter: map islet_name -> cluster for core/peri cells
@@ -490,10 +497,10 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
 
       donor_id <- selected_donor()
       req(donor_id)
+      title <- paste0("Donor ", donor_id, " (", ds, ")")
+      counts <- paste0(nrow(fg), " foreground cells | ", nrow(bg), " background cells")
       p + ggplot2::labs(
-          title = paste0("Donor ", donor_id, " (", ds, ")"),
-          subtitle = paste0(nrow(fg), " foreground cells | ",
-                            nrow(bg), " background cells"),
+          title = title, subtitle = counts, alt = paste(title, counts),
           x = expression(paste("X centroid (", mu, "m)")),
           y = expression(paste("Y centroid (", mu, "m)"))
         ) +
@@ -513,7 +520,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
     tissue_scatter_height <- reactive(spatial_tissue_plot_height(spatial_tissue_scatter_plot(), tissue_scatter_width()))
     output$tissue_scatter <- bindCache(
       shiny::renderPlot({ spatial_tissue_scatter_plot() }, height = function() tissue_scatter_height(), res = 72, bg = "transparent"),
-      selected_donor(), donor_status(), input$region_filter, input$color_by, input$pheno_filter,
+      selected_donor(), selected_tissue_keys(), donor_status(), input$region_filter, input$color_by, input$pheno_filter,
       input$color_background, palette(), has_leiden(), macrophage_markers(), tissue_scatter_width(), tissue_scatter_height(),
       if (identical(input$color_by, "leiden") && has_leiden()) list(input$leiden_res, islet_leiden_map()) else NULL,
       scatter_zoom$xmin, scatter_zoom$xmax, scatter_zoom$ymin, scatter_zoom$ymax, islet_theme_mode(),
@@ -701,7 +708,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
           discrete(g, lv, setNames(rep_len(c("#E69F00", "#56B4E9", "#009E73", "#CC79A7"), length(lv)), lv),
                    "Age group")
         },
-        race_ethnicity = , recovery_type = , cause_of_death = , ABO_group = {
+        race_ethnicity = {
           g <- as.character(comp[[key]])
           g[!nzchar(g)] <- NA
           lv <- sort(unique(g[!is.na(g)]))
