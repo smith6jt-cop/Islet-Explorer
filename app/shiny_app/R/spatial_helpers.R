@@ -127,6 +127,7 @@ CD_MAX_OUTSIDE_UM <- 200
 CD_BAND_UM        <- 20
 CD_COMP_BIN_UM    <- 5      # composition bar width (zero-anchored)
 CD_HIST_BINS      <- 160L   # density bins over the symlog range
+CD_DENSITY_BW_UM  <- 5      # Gaussian standard deviation in physical distance
 cd_symlog     <- function(x) sign(x) * log10(1 + abs(x) / CD_SYMLOG_C)
 cd_symlog_inv <- function(t) sign(t) * CD_SYMLOG_C * (10^abs(t) - 1)
 cd_symlog_ticks <- function(lo, hi) {
@@ -303,12 +304,42 @@ CELL_DIST_MARKER_COLORS <- c(
   }
 }
 
+# Smooth binned counts in micrometers. Each column distributes one source bin's
+# cells over the displayed range, including empty bins and across the islet border.
+.cd_density_profile <- function(agg, totals, lo, hi, n_bins, norm) {
+  transformed_edges <- seq(cd_symlog(lo), cd_symlog(hi), length.out = n_bins + 1L)
+  edges <- cd_symlog_inv(transformed_edges)
+  width <- diff(edges)
+  x <- head(transformed_edges, -1L) + diff(transformed_edges) / 2
+  real_x <- cd_symlog_inv(x)
+  kernel_mass <- function(centers) {
+    diff(stats::pnorm(outer(edges, centers, "-"), sd = CD_DENSITY_BW_UM))
+  }
+  # Reflect kernel tails at the two display limits to preserve mass and avoid an
+  # artificial drop at the endpoints. Zero is internal and is smoothed across.
+  weights <- kernel_mass(real_x) + kernel_mass(2 * lo - real_x) + kernel_mass(2 * hi - real_x)
+
+  groups <- split(agg, as.character(agg$donor_status))
+  hist <- do.call(rbind, lapply(groups, function(group) {
+    status <- as.character(group$donor_status[1L])
+    counts <- numeric(n_bins)
+    counts[group$binx + 1L] <- group$n
+    denominator <- if (identical(norm, "prop")) as.numeric(totals[status]) else 1
+    data.frame(donor_status = status, binx = seq_len(n_bins) - 1L, n = counts,
+               x = x, real_x = real_x, raw_dens = counts / width / denominator,
+               dens = as.vector(weights %*% counts) / width / denominator)
+  }))
+  rownames(hist) <- NULL
+  list(hist = hist, lo = lo, hi = hi, n_by_status = tapply(agg$n, agg$donor_status, sum),
+       norm = norm)
+}
+
 #' Density of signed distance-to-islet, pooled per cell, split by donor status,
 #' over a symlog axis.
 #'   mode  "phenotype" | "marker"; group "__all__" or a phenotype/marker.
 #'   norm  "prop" = fraction of the disease class's cells (÷ that group's total,
 #'         correcting for different total cell numbers per group) | "count".
-#' Returns list(hist[donor_status,binx,n,x,real_x,dens], lo, hi, n_by_status,
+#' Returns list(hist[donor_status,binx,n,x,real_x,raw_dens,dens], lo, hi, n_by_status,
 #' norm). `dens` is per REAL um of distance either way.
 .query_cell_distance_hist_memory <- function(mode, group, statuses, norm = "prop", n_bins = CD_HIST_BINS,
                                              dist_col = "signed_dist") {
@@ -327,20 +358,7 @@ CELL_DIST_MARKER_COLORS <- c(
   d$binx <- pmin(pmax(floor((cd_symlog(d$signed_dist) - tlo) / dt), 0L), n_bins - 1L)
   agg <- dplyr::count(d, donor_status, binx, name = "n")
   if (nrow(agg) == 0) return(NULL)
-  tc <- tlo + (agg$binx + 0.5) * dt
-  agg$x <- tc
-  agg$real_x <- cd_symlog_inv(tc)
-  rlo <- cd_symlog_inv(tlo + agg$binx * dt)
-  rhi <- cd_symlog_inv(tlo + (agg$binx + 1) * dt)
-  width <- pmax(rhi - rlo, 1e-6)
-  if (identical(norm, "prop")) {
-    denom <- as.numeric(status_totals[as.character(agg$donor_status)])
-    agg$dens <- agg$n / denom / width
-  } else {
-    agg$dens <- agg$n / width
-  }
-  n_by_status <- tapply(agg$n, agg$donor_status, sum)
-  list(hist = as.data.frame(agg), lo = lo, hi = hi, n_by_status = n_by_status, norm = norm)
+  .cd_density_profile(agg, status_totals, lo, hi, n_bins, norm)
 }
 
 #' Composition vs distance: per (status, distance bin, item) for stacked bars,
@@ -454,23 +472,7 @@ CELL_DIST_MARKER_COLORS <- c(
     " GROUP BY donor_status, binx ORDER BY donor_status, binx"
   ), dist_col))
   if (!nrow(agg)) return(NULL)
-  agg$binx <- as.integer(agg$binx)
-  agg$n <- as.numeric(agg$n)
-  tc <- tlo + (agg$binx + 0.5) * dt
-  agg$x <- tc
-  agg$real_x <- cd_symlog_inv(tc)
-  rlo <- cd_symlog_inv(tlo + agg$binx * dt)
-  rhi <- cd_symlog_inv(tlo + (agg$binx + 1) * dt)
-  width <- pmax(rhi - rlo, 1e-6)
-  if (identical(norm, "prop")) {
-    denom <- as.numeric(totals$n[match(agg$donor_status, totals$donor_status)])
-    agg$dens <- agg$n / denom / width
-  } else {
-    agg$dens <- agg$n / width
-  }
-  n_by_status <- tapply(agg$n, agg$donor_status, sum)
-  list(hist = as.data.frame(agg), lo = lo, hi = hi,
-       n_by_status = n_by_status, norm = norm)
+  .cd_density_profile(agg, stats::setNames(totals$n, totals$donor_status), lo, hi, n_bins, norm)
 }
 
 .query_cell_distance_composition_duckdb <- function(mode, items, statuses, norm = "prop",
