@@ -8,6 +8,39 @@
   env
 }
 
+test_that("tissue scatter filters core and peri cells by donor-specific object membership", {
+  env <- .spatial_layout_env()
+  for (expr in parse(.find_source("R/00_globals.R"))) {
+    if (is.call(expr) && identical(expr[[1]], as.name("<-")) &&
+        identical(expr[[2]], as.name("islet_canonical_donor_id"))) eval(expr, env)
+  }
+  comp <- data.frame(`Case ID` = c(112, 112, 6505),
+                     islet_key = c("Islet_Islet_4", "Cluster_7", "Islet_8"),
+                     object_class = c("Islet", "EndocrineCluster", "Islet"), check.names = FALSE)
+  cells <- data.frame(id = 1:7, cell_region = c("core", "peri", "core", "peri", "tissue", "tissue", "core"),
+                      islet_name = c("Islet_4", "Islet_Islet_4", "Cluster_7", "Cluster_7", "", NA, "Islet_8"))
+  shown <- function(classes) {
+    keys <- env$spatial_donor_object_keys(comp[comp$object_class %in% classes, ], "0112")
+    env$spatial_tissue_cells_for_objects(cells, keys)$id
+  }
+  expect_identical(shown(c("Islet", "EndocrineCluster")), 1:6)
+  expect_identical(shown("Islet"), c(1L, 2L, 5L, 6L))
+  expect_identical(shown("EndocrineCluster"), 3:6)
+  expect_identical(shown(character()), 5:6)
+  expect_identical(env$spatial_donor_object_keys(comp, "6505"), "Islet_8")
+})
+
+test_that("class filters treat legacy tables without a class column as islets", {
+  env <- new.env(parent = globalenv())
+  sys.source(.find_source("R/data_loading.R"), envir = env)
+  comp <- data.frame(islet_key = c("Islet_1", "Islet_2"))
+  pd <- list(comp = comp, targets_all = comp, markers_all = comp)
+  expect_identical(env$filter_prepared_by_object_class(pd, "Islet"), pd)
+  for (classes in list("EndocrineCluster", character())) {
+    expect_identical(lapply(env$filter_prepared_by_object_class(pd, classes), nrow), lapply(pd, function(x) 0L))
+  }
+})
+
 .spatial_layout_plot <- function(env, labels, width) {
   cells <- data.frame(X_centroid = rep(c(0, 6000), length(labels)),
                       Y_centroid = rep(c(0, 4000), length(labels)),

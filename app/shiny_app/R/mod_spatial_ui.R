@@ -80,7 +80,8 @@ spatial_ui <- function(id) {
         div(class = "card", style = "padding: 15px; margin-bottom: 15px; height: 100%;",
           div(style = "display: flex; align-items: center; gap: 10px; margin-bottom: 8px;",
             card_title_help("Tissue Scatter Plot", help = list(
-              tags$p("Every analyzed cell of the chosen donor at its position. Drag to zoom; double-click or Reset",
+              tags$p("The scatter shows tissue background and cells assigned to the checked endocrine object classes.",
+                     " Unchecking a class hides its core and peri cells. Drag to zoom; double-click or Reset",
                      " Zoom to return. Show cells (Data controls) limits the plot to cells in endocrine-object cores,",
                      " or cores and their 20 \u00b5m peri-islet bands."),
               unclassified_help_ui())),
