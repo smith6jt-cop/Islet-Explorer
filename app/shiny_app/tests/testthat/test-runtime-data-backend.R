@@ -142,6 +142,35 @@ test_that("DuckDB cell-distance queries preserve in-memory results", {
   env$islet_disconnect_backend()
 })
 
+test_that("density smoothing crosses zero and conserves each group's cells in physical distance", {
+  env <- make_backend_env(tempdir())
+  sys.source(.find_source("R/spatial_helpers.R"), envir = env)
+  n_bins <- 160L
+  edges <- env$cd_symlog_inv(seq(env$cd_symlog(-50), env$cd_symlog(200), length.out = n_bins + 1L))
+  peaks <- findInterval(c(-3, 3), edges) - 1L
+  agg <- data.frame(donor_status = c("ND", "ND", "T1D"), binx = c(peaks, n_bins - 1L),
+                    n = c(20, 20, 5))
+  totals <- c(ND = 100, T1D = 10)
+  profile <- function(norm) env$.cd_density_profile(agg, totals, -50, 200, n_bins, norm)$hist
+  counts <- profile("count")
+  nd <- subset(counts, donor_status == "ND")
+  border <- which.min(abs(nd$real_x))
+  expect_equal(nd$n[border], 0)
+  expect_equal(nd$raw_dens[border], 0)
+  expect_gt(nd$dens[border], max(nd$dens[peaks + 1L]))
+  expect_true(all(counts$dens >= 0))
+  for (status in names(totals)) {
+    h <- subset(counts, donor_status == status)
+    expect_equal(sum(h$dens * diff(edges)), sum(agg$n[agg$donor_status == status]))
+  }
+  expect_equal(profile("prop")$dens, counts$dens / unname(totals[counts$donor_status]))
+
+  # Constant density should also stay level at the two display limits.
+  flat <- data.frame(donor_status = "ND", binx = seq_len(n_bins) - 1L, n = diff(edges))
+  level <- env$.cd_density_profile(flat, totals, -50, 200, n_bins, "count")$hist$dens
+  expect_lt(max(abs(level - 1)), 0.02)
+})
+
 test_that("Spatial hides Conflict subsets without changing raw cells or denominators", {
   skip_if_not_installed("DBI")
   skip_if_not_installed("duckdb")

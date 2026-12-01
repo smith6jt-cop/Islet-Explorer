@@ -1404,7 +1404,9 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
                        " scattered through the tissue, so most cells beyond 20 \u00b5m are then measured to a Cluster",
                        " and the profile around Islets is blurred."),
                 tags$p("Both views run to 200 \u00b5m outside the border. Composition bars are 5 \u00b5m wide;",
-                       " density curves use 160 bins on the symlog axis. The dashed line is the border and the",
+                       paste0(" Density curves use Gaussian smoothing (", CD_DENSITY_BW_UM,
+                              " µm bandwidth) across the border. The CSV includes observed counts and smoothed values."),
+                       "The dashed line is the border and the",
                        " dotted line the outer edge of the 20 \u00b5m peri-islet band."))
             ),
             tagList(
@@ -1983,7 +1985,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
         } else {
           x <- d$res$hist
           data.frame(donor_status = x$donor_status, distance_um = x$real_x, symlog_x = x$x,
-                     value = x$dens, stringsAsFactors = FALSE)
+                     value = x$dens, raw_density = x$raw_dens, cells = x$n, stringsAsFactors = FALSE)
         }
         tab <- tab[order(match(tab$donor_status, d$status_order), tab[[if (composition) "item" else "distance_um"]],
                          tab$distance_um), , drop = FALSE]
@@ -2001,7 +2003,8 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
                                                              sep = " = ", collapse = "; ")),
           "Pooled per cell: every cell counts once, so donors with more cells weigh more.",
           if (composition) "value = proportion of the cells at that distance (or the cell count when Raw count) per 5 µm bin; distance_um is the bin position."
-          else "value = the plotted density per µm (proportion of the status's class cells, or cells per µm when Raw count); symlog_x is the plotted axis."
+          else paste0("value = plotted density per µm with Gaussian smoothing (bandwidth ", CD_DENSITY_BW_UM,
+                      " µm). raw_density = unsmoothed density in the same units. cells = observed bin count.")
         ))
       }
     )
@@ -2102,8 +2105,8 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
           y_max <- max(hist$dens)
           type_label <- if (identical(group, "__all__")) "All cells"
                         else if (identical(mode, "marker")) paste0(group, "+") else phenotype_text(group)
-          y_title <- if (identical(norm, "prop")) "Fraction of class cells per µm"
-                     else "Cells per µm of distance"
+          y_title <- if (identical(norm, "prop")) "Smoothed fraction of class cells per µm"
+                     else "Smoothed cells per µm of distance"
           leg_title <- if (identical(norm, "prop")) "Status (proportion of class):"
                        else "Status (pooled counts):"
           p <- plot_ly()
