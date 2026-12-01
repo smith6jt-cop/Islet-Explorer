@@ -236,14 +236,15 @@ await check('spatial_umap_colour_choices', () => page.evaluate(() => {
   const values = Object.keys(el.selectize.options);
   const want = ['leiden', 'donor_status', 'n_aab', 'donor', 'age', 'age_group', 'gender', 'BMI', 'HbA1c_percent',
     'C_peptide_ng_mL', 't1d_duration_years', 'immune_frac_peri', 'immune_frac_core', 'islet_diam_um', 'total_cells_core'];
-  return {passed: want.every(v => values.includes(v)), values,
-    left: el.selectize.getValue(), right: document.getElementById('spatial-umap_color_right').selectize.getValue()};
+  const removed = ['cause_of_death', 'recovery_type', 'ICU_days', 'transit_time_min', 'pancreas_weight_g', 'RIN', 'ABO_group'];
+  const right = document.getElementById('spatial-umap_color_right').selectize;
+  const valid = opts => want.every(v => opts.includes(v)) && removed.every(v => !opts.includes(v));
+  return {passed: valid(values) && valid(Object.keys(right.options)), values,
+    left: el.selectize.getValue(), right: right.getValue()};
 }));
 
-// The nPOD donor fields of v10 (2026-10-22) are among them.
 const colourings = ['donor_status', 'donor', 'age', 'age_group', 'gender', 'BMI', 'HbA1c_percent', 'C_peptide_ng_mL',
-  't1d_duration_years', 'n_aab', 'race_ethnicity', 'cause_of_death', 'recovery_type', 'ABO_group', 'ICU_days',
-  'transit_time_min', 'pancreas_weight_g', 'RIN', 'peak_glucose_mg_dL', 'immune_frac_core', 'islet_diam_um',
+  't1d_duration_years', 'n_aab', 'race_ethnicity', 'peak_glucose_mg_dL', 'immune_frac_core', 'islet_diam_um',
   'total_cells_core', 'leiden'];
 const drawn = {};
 for (const value of colourings) {

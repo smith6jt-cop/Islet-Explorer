@@ -10,11 +10,7 @@ TRAJ_DONOR_FIELDS <- c(
   "Admission glucose (mg/dL)" = "admission_glucose_mg_dL",
   "Peak glucose (mg/dL)" = "peak_glucose_mg_dL",
   "Autoantibodies (number positive)" = "n_aab", "GADA" = "AAb_GADA",
-  "IA-2A" = "AAb_IA2A", "mIAA" = "AAb_mIAA", "ZnT8A" = "AAb_ZnT8A",
-  "Cause of death" = "cause_of_death", "Recovery type" = "recovery_type",
-  "ICU stay (days)" = "ICU_days", "Organ transit time (min)" = "transit_time_min",
-  "Pancreas weight (g)" = "pancreas_weight_g", "RNA integrity (RIN)" = "RIN",
-  "Blood group (ABO)" = "ABO_group"
+  "IA-2A" = "AAb_IA2A", "mIAA" = "AAb_mIAA", "ZnT8A" = "AAb_ZnT8A"
 )
 
 trajectory_case_id <- function(x) {
@@ -45,7 +41,7 @@ trajectory_donor_metadata <- function(path = data_path("donor_metadata.csv")) {
     d[[field]] <- unname(c("TRUE" = TRUE, "FALSE" = FALSE, "1" = TRUE, "0" = FALSE)[
       toupper(as.character(d[[field]]))])
   }
-  categories <- c("age_group", "gender", "race_ethnicity", "cause_of_death", "recovery_type", "ABO_group")
+  categories <- c("age_group", "gender", "race_ethnicity")
   numeric_fields <- setdiff(unname(TRAJ_DONOR_FIELDS), c(categories, flags))
   for (field in intersect(numeric_fields, names(d))) d[[field]] <- suppressWarnings(as.numeric(d[[field]]))
   # Older exports encode unmeasured HbA1c as zero. Zero duration and zero

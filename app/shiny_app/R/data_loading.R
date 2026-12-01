@@ -680,10 +680,14 @@ load_shared_prepared_data <- function(root = data_root) {
 #' `classes` NULL keeps everything; an empty selection keeps nothing.
 filter_prepared_by_object_class <- function(prepared, classes) {
   if (is.null(prepared) || is.null(classes)) return(prepared)
+  # Frozen islet-only releases predate the object_class column.
+  legacy_islets <- !is.null(prepared$comp) && !"object_class" %in% names(prepared$comp)
   for (tbl in c("comp", "targets_all", "markers_all")) {
     d <- prepared[[tbl]]
     if (!is.null(d) && "object_class" %in% names(d)) {
       prepared[[tbl]] <- d[d$object_class %in% classes, , drop = FALSE]
+    } else if (legacy_islets && !is.null(d) && !"Islet" %in% classes) {
+      prepared[[tbl]] <- d[FALSE, , drop = FALSE]
     }
   }
   prepared
