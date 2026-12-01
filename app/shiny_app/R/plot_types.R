@@ -29,11 +29,7 @@ PLOT_CLINICAL_CHOICES <- c(
   "Weight (kg)"                      = "weight_kg",
   "BMI percentile"                   = "BMI_percentile",
   "Admission glucose (mg/dL)"        = "admission_glucose_mg_dL",
-  "Peak glucose (mg/dL)"             = "peak_glucose_mg_dL",
-  "ICU stay (days)"                  = "ICU_days",
-  "Organ transit time (min)"         = "transit_time_min",
-  "Pancreas weight (g)"              = "pancreas_weight_g",
-  "RNA integrity (RIN)"              = "RIN"
+  "Peak glucose (mg/dL)"             = "peak_glucose_mg_dL"
 )
 
 PLOT_STATUS_LEVELS <- c("ND", "Aab+", "T1D")
@@ -601,7 +597,7 @@ plot_types_help <- function() {
     shiny::tags$p(shiny::tags$strong("Against a donor clinical value."),
                   " Each donor's median (diamond, bars its quartiles) at a donor value from nPOD (age, BMI, HbA1c,",
                   " C-peptide, T1D duration, autoantibody count, height, weight, BMI percentile, admission and peak",
-                  " glucose, ICU stay, organ transit time, pancreas weight, RNA integrity), its objects behind it, and Spearman's \u03c1 over the donors. Donors",
+                  " glucose), its objects behind it, and Spearman's \u03c1 over the donors. Donors",
                   " without a value are left out: T1D duration applies only to T1D donors (nPOD records five of the six",
                   " as diagnosed during their terminal admission, duration 0, and one at 7 months), and the two donors",
                   " whose HbA1c nPOD records as 0 were not measured."),
