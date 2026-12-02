@@ -1,27 +1,6 @@
 #!/usr/bin/env Rscript
 # Parse literal browser programs from R syntax without sourcing/evaluating R.
 # This is a syntax/SAST input collector, not cross-language taint analysis.
-browser_literal_candidates <- function(parsed) {
-  found <- list()
-  visit <- function(node, formatted = FALSE) {
-    if (is.character(node)) {
-      for (value in node) {
-        if (grepl("function\\s*[(]|function\\s+[[:alnum:]_$]+\\s*[(]|\\b(document|window|Shiny)\\s*[.$(]", value, perl = TRUE)) {
-          found[[length(found) + 1L]] <<- list(value = value, formatted = formatted)
-        }
-      }
-    } else if (is.call(node) || is.expression(node) || is.pairlist(node)) {
-      children <- as.list(node)
-      is_sprintf <- is.call(node) && identical(node[[1L]], as.name("sprintf"))
-      for (i in seq_along(children)) {
-        if (!identical(children[[i]], quote(expr = ))) visit(children[[i]], is_sprintf && i == 2L)
-      }
-    }
-  }
-  visit(parsed)
-  found
-}
-
 browser_prepare_literal <- function(value, formatted) {
   if (formatted) {
     # Keep literal percent signs separate while replacing format arguments.
@@ -37,22 +16,42 @@ browser_prepare_literal <- function(value, formatted) {
 
 browser_extract_file <- function(path, origin = path) {
   parsed <- parse(file = path, keep.source = TRUE) # A syntax error must abort.
-  candidates <- browser_literal_candidates(parsed)
-  if (!length(candidates)) return(list())
-  parse_data <- utils::getParseData(parsed, includeText = TRUE)
-  tokens <- parse_data
-  tokens <- tokens[tokens$terminal & tokens$token == "STR_CONST", , drop = FALSE]
+  parse_data <- utils::getParseData(parsed)
+  if (!any(parse_data$token == "STR_CONST")) return(list())
+  tokens <- parse_data[parse_data$token == "STR_CONST", , drop = FALSE]
   tokens <- tokens[order(tokens$line1, tokens$col1), , drop = FALSE]
+  read_literal <- function(text) parse(text = text, keep.source = FALSE)[[1L]]
+  values <- vapply(utils::getParseText(parse_data, tokens$id), read_literal, character(1), USE.NAMES = FALSE)
+  formatted <- logical(nrow(tokens))
+  consumed <- logical(nrow(tokens))
+
+  heads <- parse_data[parse_data$token == "SYMBOL_FUNCTION_CALL" & parse_data$text %in% c("HTML", "sprintf"), ]
+  for (head_id in heads$parent) {
+    callee <- paste0(parse_data$text[parse_data$parent == head_id], collapse = "")
+    call_id <- parse_data[as.character(head_id), "parent"]
+    children <- parse_data[parse_data$parent == call_id, ]
+    # The first expression is the callee. Only direct string arguments have a matching token.
+    arguments <- children$id[children$token == "expr"][-1L]
+    pieces <- match(arguments, tokens$parent)
+    if (callee %in% c("sprintf", "base::sprintf")) {
+      if (length(pieces) && !is.na(pieces[1L])) formatted[pieces[1L]] <- TRUE
+    } else if (callee %in% c("HTML", "htmltools::HTML", "shiny::HTML")) {
+      # HTML(text, ...) joins positional literal arguments with a single space.
+      if (length(pieces) < 2L || anyNA(pieces) || any(children$token == "EQ_SUB") ||
+          sum(children$token == "','") != length(pieces) - 1L) next
+      values[pieces[1L]] <- paste(values[pieces], collapse = " ")
+      tokens$line2[pieces[1L]] <- tokens$line2[tail(pieces, 1L)]
+      consumed[pieces[-1L]] <- TRUE
+    }
+  }
+
+  is_program <- grepl("function\\s*[(]|function\\s+[[:alnum:]_$]+\\s*[(]|\\b(document|window|Shiny)\\s*[.$(]",
+                      values, perl = TRUE)
   records <- list()
-  for (i in seq_len(nrow(tokens))) {
-    literal <- parse(text = utils::getParseText(parse_data, tokens$id[i]), keep.source = FALSE)[[1L]]
-    if (!is.character(literal) || length(literal) != 1L) next
-    matched <- which(vapply(candidates, function(x) identical(x$value, literal), logical(1)))
-    if (!length(matched)) next
-    formatted <- any(vapply(candidates[matched], `[[`, logical(1), "formatted"))
+  for (i in which(is_program & !consumed)) {
     records[[length(records) + 1L]] <- c(
       list(origin = origin, line_start = tokens$line1[i], line_end = tokens$line2[i]),
-      browser_prepare_literal(literal, formatted)
+      browser_prepare_literal(values[i], formatted[i])
     )
   }
   records

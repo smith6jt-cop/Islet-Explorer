@@ -52,3 +52,19 @@ test_that("long multiline literals are recovered from source without parser disp
   expect_false(record$sprintf_placeholders_replaced)
   unlink(fixture)
 })
+
+test_that("split HTML scripts match the rendered JavaScript and retain their source span", {
+  fixture <- tempfile(fileext = ".R")
+  parts <- c("(function(){", "window.ready =", "true;", "})();")
+  writeLines(c('tags$script(htmltools::HTML("(function(){",', '    "window.ready =",',
+               '    "true;",', '    "})();"))', 'other <- "window.ready ="'), fixture)
+  result <- browser_extract_file(fixture)
+  expect_length(result, 2L)
+  expect_identical(result[[1L]]$code, as.character(do.call(htmltools::HTML, as.list(parts))))
+  expect_identical(c(result[[1L]]$line_start, result[[1L]]$line_end), c(1L, 4L))
+  expect_identical(result[[2L]]$code, parts[2L])
+  js <- tempfile(fileext = ".js")
+  writeLines(result[[1L]]$code, js)
+  expect_identical(system2("node", c("--check", shQuote(js))), 0L)
+  unlink(c(fixture, js))
+})
