@@ -306,7 +306,7 @@ try {
       }, ADDITIONS, EXCLUDED, EXPANDED_DONORS));
       await check('render_expanded_leiden_umap', () => rendered(page, '#spatial-leiden_umap', 'plotly'));
       // Owner, 2026-10-19: the two UMAPs are one size. Owner review, 2026-10-20: the Neighborhood cards were
-      // replaced (insulitis prevalence, immune cells and beta-cell content, immune gradient, donor heatmap, cluster
+      // replaced (Immune Cell Prevalence, immune cells and beta-cell content, immune gradient, donor heatmap, cluster
       // membership); each must draw data.
       await check('spatial_umaps_one_size_and_review_cards_drawn', async () => {
         await rendered(page, '#spatial-spatial_umap_immune', 'plotly');

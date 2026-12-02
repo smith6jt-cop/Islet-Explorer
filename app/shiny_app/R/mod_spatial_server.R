@@ -1243,8 +1243,8 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
         h5(card_heading_text(txt), style = "font-size: 15px; font-weight: 600; margin: 0;"),
         card_help(paste(txt, "help"), ..., unclassified_help_ui()))
       ctrl_row   <- "display: flex; gap: 6px 18px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 4px;"
-      dl_csv <- function(id) div(style = "margin-top: 6px;",
-        downloadButton(ns(id), "Download CSV", style = "font-size: 12px; padding: 3px 10px;"))
+      dl_csv <- function(id, label = "Download CSV") div(style = "margin-top: 6px;",
+        downloadButton(ns(id), label, style = "font-size: 12px; padding: 3px 10px;"))
 
       tagList(
         # ==== Section heading ====
@@ -1261,7 +1261,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
         fluidRow(style = "display: flex; flex-wrap: wrap;",
           column(4,
             div(class = "card", style = card_style,
-              card_title("Insulitis prevalence",
+              card_title("Immune Cell Prevalence",
                 tags$p("Each donor's proportion of the selected endocrine objects with at least the chosen number of",
                        " immune cells in the core and the 20 µm band. Immune cells are every T Cell, B Cell,",
                        " Macrophage and other leukocyte, subtyped or not. Bars are donor means ± SEM and each",
@@ -1274,7 +1274,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
                 sliderInput(ns("insulitis_threshold"), "Immune cells per object (at least)", min = 1, max = 50,
                             value = 15, step = 1, width = "100%")),
               plotlyOutput(ns("insulitis_bars"), height = "420px"),
-              dl_csv("dl_insulitis_csv")
+              dl_csv("dl_insulitis_csv", "Download Immune Cell Prevalence CSV")
             )
           ),
           column(4,
@@ -1575,19 +1575,19 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
       d <- insulitis_data()
       thr <- input$insulitis_threshold %||% 15
       donor_points_bars(d, paste0("Proportion of objects with ≥", thr, " immune cells"),
-                        "Insulitis prevalence", "spatial_insulitis_prevalence", fmt = "%.3f", percent = TRUE)
+                        "Immune Cell Prevalence", "spatial_immune_cell_prevalence", fmt = "%.3f", percent = TRUE)
     })
 
     output$dl_insulitis_csv <- downloadHandler(
-      filename = function() paste0("spatial_insulitis_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
+      filename = function() paste0("spatial_immune_cell_prevalence_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
       content = function(file) {
         d <- tryCatch(insulitis_data(), error = function(e) NULL)
         out <- if (is.null(d)) NULL else
           data.frame(case_id = d$case_id, donor_status = as.character(d$status), objects = d$objects,
                      insulitic_objects = d$insulitic, proportion = d$value, stringsAsFactors = FALSE)
         write_islet_csv(file, out, islet_csv_header(
-          "Spatial — insulitis prevalence per donor",
-          paste("Insulitic object: at least", input$insulitis_threshold %||% 15,
+          "Spatial — Immune Cell Prevalence per donor",
+          paste("Object meeting the threshold: at least", input$insulitis_threshold %||% 15,
                 "immune cells (every immune label) in the core and the 20 um band"),
           paste("Donor groups:", paste(input$groups %||% "(all)", collapse = ", ")),
           paste("Endocrine objects:", paste(sort(unique(as.character(prepared()$comp$object_class %||% "Islet"))), collapse = ", ")),

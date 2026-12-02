@@ -3,7 +3,7 @@
 # Layout: Data / View control panels (control_panel(), frozen by tab_controls()), then Tissue Scatter (col-7) + Leiden
 # clusters (col-5: composition over membership), then the two linked islet-level UMAPs side by side in a full-width row
 # and the segmentation panel of the object clicked in them
-# + Neighborhood Analysis cards below (rendered server-side in output$neighborhood_cards): insulitis prevalence /
+# + Neighborhood Analysis cards below (rendered server-side in output$neighborhood_cards): Immune Cell Prevalence /
 #   immune cells and beta-cell content / immune gradient row, composition card, distance-to-islet profile card
 #   (owner review, 2026-10-20). Each panel and card's prose lives in its own "?" popover (card_help()).
 
