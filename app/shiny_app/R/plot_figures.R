@@ -40,7 +40,7 @@ plot_jitter <- function(x, y, width, height, seed) {
 plot_jitter_default_height <- function(y) {
   y <- y[is.finite(y)]
   if (length(y) < 2) return(0)
-  0.4 * ggplot2::resolution(y, zero = FALSE, discrete = TRUE)
+  0.4 * ggplot2::resolution(y, zero = FALSE)
 }
 
 #' The pseudo-log (asinh) y-axis breaks of the Plot cards: 0 and the powers of `base` up to the data, thinned where
