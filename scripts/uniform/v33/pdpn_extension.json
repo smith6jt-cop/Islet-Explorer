@@ -1,0 +1,26 @@
+{
+  "ND_6232": {
+    "core_fraction": 0.5,
+    "core_log_contrast": 1.0,
+    "core_mean_fraction": 1.1,
+    "core_length_um": 5,
+    "core_aspect": 3,
+    "max_occupancy": 0.18,
+    "growth_max_occupancy": 0.52,
+    "radius_um": 75,
+    "pixel_floors": [
+      1.0,
+      0.75,
+      0.5,
+      0.3,
+      0.18,
+      0.11
+    ],
+    "local_normalization": {
+      "weak_contrast": 1.4,
+      "strong_contrast": 3.0,
+      "track_length_um": 13.588068190514944,
+      "new_fragment_length_um": 8
+    }
+  }
+}

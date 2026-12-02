@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -459,9 +460,33 @@ def manifest(out: Path) -> dict:
     return {e['image_name']: e for e in json.loads((out / 'project_manifest.json').read_text())['entries']}
 
 
+def physical_channel_source(entry: dict) -> bool:
+    """Identify the five archived quantification TIFFs whose QuPath channel names were reversed."""
+    if entry['image_name'] not in {'ND_6356', 'Aab_6450', 'Aab_6505', 'ND_6516', 'T1D_6563'}:
+        return False
+    default = REPO / 'data/development/v33-pubapp-handoff/physical-marker-measurements/physical_channel_sources.json'
+    registry_path = Path(os.environ.get('V33_PHYSICAL_CHANNEL_SOURCES', default))
+    if not registry_path.is_file():
+        raise FileNotFoundError('Set V33_PHYSICAL_CHANNEL_SOURCES to the source identity registry from the v33 handoff')
+    source = json.loads(registry_path.read_text())[entry['image_name']]
+    path = Path(entry['image_path'])
+    if path.resolve() != Path(source['path']).resolve():
+        return False
+    stat = path.stat()
+    if (stat.st_size, stat.st_mtime_ns) != (source['size'], source['mtime_ns']):
+        raise ValueError(f"Acquisition image changed: {path}")
+    return True
+
+
 def channels(out: Path, entry_id) -> list[str]:
     server = json.loads((out / 'qupath' / 'data' / str(entry_id) / 'server.json').read_text())
-    return [c['name'] for c in server['metadata']['channels']]
+    names = [c['name'] for c in server['metadata']['channels']]
+    entry = next(e for e in manifest(out).values() if str(e['entry_id']) == str(entry_id))
+    if physical_channel_source(entry):
+        if set(names[8:10]) != {'HLADR', 'PDPN'}:
+            raise ValueError(f"Unexpected acquisition channel layout for {entry['image_name']}")
+        names[8:10] = ['PDPN', 'HLADR']
+    return names
 
 
 def typing_dir(out: Path) -> Path:

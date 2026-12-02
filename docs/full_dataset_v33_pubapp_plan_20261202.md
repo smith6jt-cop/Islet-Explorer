@@ -1,5 +1,7 @@
 # Consolidate Islet Explorer into `main`, then update the full cohort
 
+**December 2 handoff.** The owner approved the 20-donor v33 inputs. The release session can use the [approved snapshot and rebuild instructions](v33_pubapp_handoff_20261202.md).
+
 **Git cleanup can proceed while v33 finishes. The cohort rebuild and PubApp rollout wait for the completed 20-donor handoff.** This session is in read-only Plan Mode. Saving the repository file, creating commits, opening PRs, and merging are pending.
 
 ## 1. Save the plan and preserve outstanding work
