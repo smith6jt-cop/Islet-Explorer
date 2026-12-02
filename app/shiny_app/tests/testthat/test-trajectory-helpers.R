@@ -127,19 +127,6 @@ test_that("the provenance line names the fitted inputs by region", {
   expect_match(inputs_text(NULL), "not reported", fixed = TRUE)
 })
 
-test_that("donor annotations summarize each donor's fitted islets on the selected scale", {
-  obs <- data.frame(imageid = c("112", "112", "112", "6505", "6505"),
-                    donor_status = c("ND", "ND", "ND", "Aab+", "Aab+"),
-                    pseudotime = c(.03, .07, NA, .12, .48), pt_rank = c(.125, .375, NA, .625, .875))
-  ranks <- trajectory_donor_summary(obs, "rank")
-  expect_identical(ranks$case_id, c("112", "6505"))
-  expect_identical(ranks$n_islets, c(2L, 2L))
-  expect_equal(ranks$median_pt, c(.25, .75))
-  expect_equal(ranks$third_quartile - ranks$first_quartile, c(.125, .125))
-  expect_equal(trajectory_donor_summary(obs, "raw")$median_pt, c(.05, .30))
-  expect_equal(nrow(trajectory_donor_summary(NULL, "rank")), 0)
-})
-
 test_that("trajectory identities preserve complete donor and islet names", {
   keys <- trajectory_link_key(c("0078", "112", "78", "6356"),
     c("Islet_1234", "Islet_1", "Islet_Islet_1", "Islet_1"))

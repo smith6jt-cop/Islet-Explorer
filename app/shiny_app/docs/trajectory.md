@@ -18,7 +18,7 @@ The feature-colored UMAP scales each measure over the displayed objects. It uses
 
 ### Donor demographics and clinical history
 
-The donor annotation plot shows each donor’s median islet pseudotime and the middle 50% of that donor’s islets on the selected pseudotime scale. Both PAGA panels can color the fitted islets by the same donor fields. Donor measurements come from the released nPOD donor table, joined by case ID. The trajectory and PAGA CSV downloads include those fields and the C-peptide censor flag. Age, clinical history, and laboratory measurements are annotations on the fitted trajectory.
+Both PAGA panels can color fitted islets by donor field. Donor measurements come from the released nPOD donor table, joined by case ID. The trajectory and PAGA CSV downloads include those fields and the C-peptide censor flag. Age, clinical history, and laboratory measurements are annotations on the fitted trajectory.
 
 ### Donor age guidance in the PAGA panels
 

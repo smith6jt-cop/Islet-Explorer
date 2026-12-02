@@ -201,19 +201,6 @@ trajectory_ui <- function(id) {
         )
       )
     ),
-    fluidRow(
-      column(12,
-        div(class = "card", style = "padding: 15px; margin-bottom: 20px;",
-          card_title_help("Pseudotime by donor annotation",
-            help = list(tags$p("Each donor contributes one point at their median fitted-islet pseudotime.",
-                               " Horizontal bars span the middle 50% of that donor's islets.",
-                               " Numeric measurements with missing values are omitted.",
-                               " An open downward triangle marks a C-peptide upper limit."))),
-          uiOutput(ns("donor_annotation_field")),
-          plotlyOutput(ns("donor_annotation_plot"), height = 390)
-        )
-      )
-    ),
     # ---- PAGA force-directed layout (Barlow et al. Fig 2B/2E) ----------
     # The feature-vs-pseudotime scatter above cannot be de-overplotted by any
     # axis transform: the pile-up is at EXACT zero (95.6% of islets have no CD8a

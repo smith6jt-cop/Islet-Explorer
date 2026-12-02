@@ -526,7 +526,7 @@ objects selected in the tab's Data controls (the immune gradient reads per-cell 
 not apply to it). The section's own control panels and outlier controls were removed; each card carries its own
 selector. Cards only appear when neighborhood data is available in the H5AD.
 
-**Insulitis prevalence**: each donor's proportion of objects with at least the chosen number of immune cells (every
+**Immune Cell Prevalence**: each donor's proportion of objects with at least the chosen number of immune cells (every
 immune label, subtyped or not) in the core and the 20 µm band; default 15, after nPOD's 15 CD45+ cells. Bars are
 donor means ± SEM with each donor as a point, and a Kruskal-Wallis p on the donor proportions. Small objects rarely reach
 the threshold, so uncheck Cluster to count Islets only. On v7, Islets only: donor medians ND 0, Aab+ 0.074, T1D

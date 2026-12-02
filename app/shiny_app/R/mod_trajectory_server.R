@@ -182,18 +182,6 @@ trajectory_umap_colour <- function(df) {
        labels = format(signif(unit * sinh(ticks), 4), trim = TRUE))
 }
 
-trajectory_donor_summary <- function(obs, pt_scale) {
-  axis <- if (identical(pt_scale, "raw")) obs$pseudotime else obs$pt_rank
-  keep <- is.finite(axis) & !is.na(obs$imageid)
-  if (!any(keep)) return(data.frame())
-  indices <- split(which(keep), as.character(obs$imageid[keep]))
-  do.call(rbind, lapply(indices, function(i) {
-    q <- unname(stats::quantile(axis[i], c(0.25, 0.5, 0.75)))
-    data.frame(case_id = as.character(obs$imageid[i[1]]), donor_status = as.character(obs$donor_status[i[1]]),
-               n_islets = length(i), first_quartile = q[1], median_pt = q[2], third_quartile = q[3])
-  }))
-}
-
 trajectory_server <- function(id, prepared, selected_islet, forced_image, active_tab = reactive("Trajectory"),
                               donor_colors_reactive = reactive(DONOR_COLORS_BRIGHT),
                               remove_outliers = reactive(FALSE),
@@ -374,54 +362,6 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
            root_islet_id = attr(pt, "root_islet_id"), root_method = attr(pt, "root_method"),
            pseudotime_n = pseudotime_n, pseudotime_features = pseudotime_features,
            pseudotime_without_inputs = pseudotime_without_inputs, cell_range = rng)
-    })
-
-    output$donor_annotation_field <- renderUI({
-      choices <- TRAJ_DONOR_FIELDS[TRAJ_DONOR_FIELDS %in% names(donor_metadata())]
-      if (!length(choices)) return(NULL)
-      selectInput(ns("donor_annotation"), "Donor annotation", choices = choices,
-                  selected = if ("age" %in% choices) "age" else unname(choices[1]))
-    })
-    output$donor_annotation_plot <- renderPlotly({
-      field <- input$donor_annotation
-      if (!islet_valid_scalar_choice(field, TRAJ_DONOR_FIELDS, "trajectory_annotation_invalid"))
-        return(plotly_islet_empty("Donor annotations unavailable"))
-      scale <- input$pt_scale %||% "rank"
-      rows <- trajectory_donor_summary(traj_with_pseudotime()$obs, scale)
-      if (!nrow(rows)) return(plotly_islet_empty("No fitted islets"))
-      rows <- trajectory_join_donor_metadata(rows, donor_metadata())
-      if (!field %in% names(rows)) return(plotly_islet_empty("Donor annotation unavailable"))
-      label <- names(TRAJ_DONOR_FIELDS)[match(field, TRAJ_DONOR_FIELDS)]
-      display <- trajectory_donor_display(rows, field)
-      censored <- rep(FALSE, nrow(rows))
-      if (identical(field, "C_peptide_ng_mL") && "C_peptide_censored" %in% names(rows)) {
-        censored <- rows$C_peptide_censored %in% TRUE & is.finite(rows[[field]])
-        display[censored] <- paste("Below detection limit:", display[censored])
-      }
-      continuous <- is.numeric(rows[[field]]) && !startsWith(field, "AAb_")
-      rows$annotation <- if (continuous) rows[[field]] else display
-      rows$symbol <- ifelse(censored, "triangle-down-open", "circle")
-      rows$hover <- paste0("Donor: ", htmltools::htmlEscape(rows$case_id), " (", htmltools::htmlEscape(rows$donor_status), ")",
-                           "<br>", htmltools::htmlEscape(label), ": ", htmltools::htmlEscape(display),
-                           "<br>Median pseudotime: ", signif(rows$median_pt, 3),
-                           "<br>Islets: ", rows$n_islets)
-      if (continuous) rows <- rows[is.finite(rows$annotation), , drop = FALSE]
-      if (!nrow(rows)) return(plotly_islet_empty("No donors have this measurement"))
-      colours <- donor_colors_reactive()
-      p <- plotly::plot_ly()
-      for (status in intersect(names(colours), unique(rows$donor_status))) {
-        d <- rows[rows$donor_status == status, , drop = FALSE]
-        p <- plotly::add_markers(p, x = d$median_pt, y = d$annotation, name = status,
-                                 marker = list(color = unname(colours[status]), size = 10, symbol = d$symbol),
-                                 error_x = list(type = "data", symmetric = FALSE,
-                                                array = d$third_quartile - d$median_pt,
-                                                arrayminus = d$median_pt - d$first_quartile),
-                                 text = d$hover, hoverinfo = "text")
-      }
-      p <- plotly::layout(p, xaxis = list(title = if (scale == "raw") "Median raw DPT" else "Median pseudotime rank"),
-                         yaxis = list(title = label, type = if (continuous) "linear" else "category",
-                                      automargin = TRUE))
-      plotly_islet_config(p, "trajectory_donor_annotations")
     })
 
     selected_measure_label <- reactive({
