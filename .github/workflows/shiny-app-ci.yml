@@ -73,6 +73,25 @@ jobs:
             r-cran-ggplot2 r-cran-plotly r-cran-ragg r-bioc-destiny \
             r-cran-lintr bandit
 
+      # The spatial and trajectory tests use ggplot2 4 and its compatible Plotly
+      # adapter. Install these and the required ggplot2 dependencies for Noble/R 4.3.
+      - name: Install verified R plotting packages
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          repo=https://packagemanager.posit.co/cran/2026-06-01/bin/linux/noble-x86_64/4.3/src/contrib
+          while read -r checksum archive; do
+            curl --fail --location --retry 3 --output "$archive" "$repo/$archive"
+            printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check
+            R CMD INSTALL --library="${R_LIBS_USER}" "$archive"
+          done <<'PACKAGES'
+          774bafe1aa433b9be5649e6ce169287d011892a29f089f51b1273d793c011fc0  gtable_0.3.6.tar.gz
+          769bb1166b921f55caece0ede48299889fadaaf435eb1478264fb9a474d3fe16  scales_1.4.0.tar.gz
+          f81f2e8f3f4a0f1af7446f941d8d58ca61a69ffb3f9d9bec36c399f8542bed09  S7_0.2.2.tar.gz
+          4a038be98ca0ce5f9c7bfb0fb377cfeb8583d67989c8cc55fd62ad8483eb33cb  ggplot2_4.0.3.tar.gz
+          e4fe8162f6f809b2aa8aa1f89ac7604b3809586a1f11f1a50fb87e3816b45db0  plotly_4.12.0.tar.gz
+          PACKAGES
+
       - name: Install verified DuckDB 1.5.2 test binary
         run: Rscript deploy/install-ci-duckdb.R
 
@@ -86,6 +105,7 @@ jobs:
           )
           missing <- required[!vapply(required, requireNamespace, logical(1), quietly = TRUE)]
           if (length(missing)) stop("Missing required CI packages: ", paste(missing, collapse = ", "))
+          stopifnot(packageVersion("ggplot2") == "4.0.3", packageVersion("plotly") == "4.12.0")
           if (!("GPKG" %in% sf::st_drivers()$name)) stop("sf/GDAL lacks the GPKG driver required by backend tests")
           message("Test capabilities verified: ", paste(required, collapse = ", "))
           RSCRIPT
