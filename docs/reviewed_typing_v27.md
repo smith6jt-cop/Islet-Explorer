@@ -1,6 +1,6 @@
 # V27 reviewed cell typing
 
-The approved 20-donor review covers 3,525,977 detections. Of these, 735,973 fall outside cell QC and 106,500 are excluded for conflicting markers. The analysis includes 2,683,504 cells. Structural-marker-only cells enter Stromal. The 369,979 cells with no qualifying typing marker are recorded as `Panel undected` and contribute to tissue totals. Trajectory fitting omits this panel result.
+The approved 20-donor review covers 3,525,977 detections. Of these, 735,973 fall outside cell QC and 106,500 are excluded for conflicting markers. The analysis includes 2,683,504 cells. Structural-marker-only cells enter Stromal. The 369,979 cells with no qualifying typing marker are recorded as `Panel undetected` and contribute to tissue totals. Trajectory fitting omits this panel result.
 
 The reviewed identities contain 12,668 CD4 and 26,207 CD8a T cells. In the last pass, 2,199 of the 3,766 generic T-cell assignments became CD4 and 1,567 became CD8a. One or both coreceptors exceeded the image threshold in 563 cells. When both were positive, the larger fold over threshold determined the subtype. In 3,203 cells both were below threshold. The recorded subtype for those cells was inferred using their marker profiles and reference subtypes from other donors, with a contribution from historical cluster votes. Of these, 404 had a winning vote below 60%.
 

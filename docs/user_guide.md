@@ -55,7 +55,7 @@ hormone-negative for endocrine cell totals. Islet, Cluster and Single are
 anatomical object classes, not additional cell identities. Unsupported cell
 assignments remain explicit in the scientific data. In the reviewed v27 typing
 there is no Unclassified family: a cell with no typing marker above threshold is
-**Panel undected**, counted in every total and left out of the trajectory;
+**Panel undetected**, counted in every total and left out of the trajectory;
 cells with competing markers and no supported identity, and cells outside cell QC,
 are excluded from the app. Earlier data releases keep the four-subclass
 **Unclassified** family.
@@ -272,7 +272,7 @@ selection stays empty and gives an explicit empty plot.
 
 The y-axis is **Proportion of selected phenotypes**. Each bar totals 100% of the
 included cells; hover also reports the proportion of all original cells. The
-Panel undected is its own category (v27; earlier releases show the four-subclass
+Panel undetected is its own category (v27; earlier releases show the four-subclass
 Unclassified family). Parent aggregates never appear beside their subclasses in the
 stack, and hidden Conflict classes are excluded.
 

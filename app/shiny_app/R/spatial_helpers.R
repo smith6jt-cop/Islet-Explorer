@@ -558,3 +558,18 @@ leiden_levels <- function(x) {
   lv <- unique(as.character(x[!is.na(x)]))
   lv[order(suppressWarnings(as.numeric(lv)), lv)]
 }
+
+
+#' Color limit for the enrichment heatmap: the 95th percentile of |values| (z, symmetric) or of the values
+#' (proportions), so one extreme donor cannot wash out the rest; never below a small floor. `clipped` counts the
+#' cells beyond it, which are drawn at full color.
+enrichment_color_limit <- function(mat, symmetric = TRUE, quantile = 0.95) {
+  v <- as.numeric(mat)
+  v <- v[is.finite(v)]
+  if (symmetric) v <- abs(v)
+  if (!length(v)) return(list(limit = if (symmetric) 1 else 0.1, clipped = 0L))
+  lim <- stats::quantile(v, quantile, names = FALSE, type = 7)
+  if (!is.finite(lim) || lim <= 0) lim <- max(v)
+  if (!is.finite(lim) || lim <= 0) lim <- if (symmetric) 1 else 0.1
+  list(limit = lim, clipped = sum(v > lim))
+}

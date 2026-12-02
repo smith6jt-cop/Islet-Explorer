@@ -140,7 +140,6 @@ test_that("v27 help presents the reviewed subtype evidence and terminal labels",
   env$root_has_terminal_review <- function() TRUE
   env$root_has_selected_endocrine <- function() FALSE
   env$identity_structure_text <- function() "Structure-qualified cell rules."
-  env$phenotype_text <- identity
   source <- tempfile(fileext = ".csv")
   on.exit(unlink(source))
   utils::write.csv(data.frame(label = c("CD4 Tcell", "CD8a Tcell", "Panel undected"),
@@ -148,6 +147,7 @@ test_that("v27 help presents the reviewed subtype evidence and terminal labels",
   env$data_path <- function(...) source
   html <- as.character(env$identity_phenotype_definitions_ui())
   expect_match(html, "CD8a direct or inferred", fixed = TRUE)
-  expect_match(html, "Panel undected", fixed = TRUE)
+  expect_match(html, "Panel undetected", fixed = TRUE)
+  expect_false(grepl("Panel undected", html, fixed = TRUE))
   expect_false(grepl("Unclassified", html, fixed = TRUE))
 })

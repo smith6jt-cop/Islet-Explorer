@@ -520,7 +520,7 @@ write_islet_csv <- function(file, df, header = character(0)) {
     project <- function(x) {
       parts <- decode(x)
       key <- unclassified_collapse(parts$label)
-      hit <- !is.na(key) & key %in% c(unname(UNCLASSIFIED_KEYS), UNCLASSIFIED_PARENT)
+      hit <- !is.na(key) & key %in% c(unname(UNCLASSIFIED_KEYS), UNCLASSIFIED_PARENT, "Panel undected")
       out <- as.character(x)
       out[hit] <- paste0(parts$prefix[hit], phenotype_text(key[hit]))
       out
@@ -1033,6 +1033,7 @@ remap_macrophage_selection <- function(prev, choices) {
 # e.g. T Cell CD4+", endocrine too, with "Cell" capitalized; "yes all superscripts" for every + and - of a label. The
 # data labels, input values and column names do not change; phenotype_text() gives the display name on every root.
 PHENOTYPE_DISPLAY_NAMES <- c(
+  "Panel undected" = "Panel undetected",
   "Macrophage_LGALS3+" = "Macrophage Gal3+", "Macrophage_LGALS3-" = "Macrophage Gal3-",
   "Beta cell" = "Endocrine Beta", "Alpha cell" = "Endocrine Alpha", "Delta cell" = "Endocrine Delta",
   "CHGA+ hormone-negative" = "Endocrine CHGA+ hormone-negative", "Endocrine" = "Endocrine",
@@ -2007,7 +2008,7 @@ identity_typing_help_ui <- function() shiny::tagList(
   shiny::tags$p("Canary evidence resolves competing compartments and lineages before their marker rules name ",
     "the cell. Conflict QC labels remain in the source audit and are hidden from app views and downloads. ",
     if (root_has_terminal_review())
-      "Cells with structural markers alone enter Stromal. Cells with no typing marker above threshold enter Panel undected. Competing markers without a supported identity are excluded. Cells that "
+      "Cells with structural markers alone enter Stromal. Cells with no typing marker above threshold enter Panel undetected. Competing markers without a supported identity are excluded. Cells that "
     else if (root_has_selected_endocrine())
       "The Unclassified display family preserves the distinct raw Tissue, Unclassified, unresolved-lineage and Doublet suspected evidence. Cells are not named after a top marker. Cells that "
     else

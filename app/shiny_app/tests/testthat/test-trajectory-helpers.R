@@ -123,7 +123,7 @@ test_that("the provenance line names the fitted inputs by region", {
                         "peri_Macrophage_LGALS3+"))
   expect_match(text, "core (2): Endocrine Beta, Macrophage Gal3⁺", fixed = TRUE)
   expect_match(text, "peri-islet band (2): Exocrine, Macrophage Gal3⁺", fixed = TRUE)
-  expect_match(text, "Panel undected", fixed = TRUE)
+  expect_match(text, "Panel undetected", fixed = TRUE)
   expect_match(inputs_text(NULL), "not reported", fixed = TRUE)
 })
 
@@ -280,5 +280,5 @@ test_that("the PAGA weight blends cached endpoints with shared viewport and base
 test_that("terminal review panel and exclusion labels never enter trajectory features", {
   env <- trajectory_input_env()
   for (region in c("core", "peri"))
-    expect_identical(env$trajectory_feature_allowed(region, c("Panel undected", "Conflicting markers - excluded")), c(FALSE, FALSE))
+    expect_identical(env$trajectory_feature_allowed(region, c("Panel undetected", "Panel undected", "Conflicting markers - excluded")), rep(FALSE, 3))
 })

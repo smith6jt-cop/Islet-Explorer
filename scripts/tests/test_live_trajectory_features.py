@@ -96,7 +96,7 @@ class LiveTrajectoryFeatures(unittest.TestCase):
 
     def test_review_panel_results_do_not_enter_the_trajectory(self):
         for region in ("core", "peri"):
-            for label in ("Panel undected", "Conflicting markers - excluded"):
+            for label in ("Panel undetected", "Panel undected", "Conflicting markers - excluded"):
                 self.assertFalse(trajectory.trajectory_feature_allowed(region, label))
 
     def test_label_sets_match_the_app(self):

@@ -1307,7 +1307,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
                        " T Cell CD4⁺ cells in a bin are often only a few."),
                 tags$p("Dividing by each donor's own tissue separates gathering at islets from a donor having more",
                        " selected cells everywhere. The All immune cells option retains its original immune definition;",
-                       if (root_has_terminal_review()) " Panel undected counts as a cell of its own. It reads per-cell data, so the Endocrine objects selector does"
+                       if (root_has_terminal_review()) " Panel undetected counts as a cell of its own. It reads per-cell data, so the Endocrine objects selector does"
                        else " Unclassified choices use their specified source populations. It reads per-cell data, so the Endocrine objects selector does",
                        " not apply.")),
               div(style = ctrl_row,
@@ -1383,7 +1383,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
                        " Cell distribution around islets. Download CSV exports the plotted table (density or",
                        " composition) with its settings in a # header."),
                 tags$p(tags$strong("Group by"),
-                       if (root_has_terminal_review()) " Phenotype lists retained cell types, including Panel undected (the endocrine"
+                       if (root_has_terminal_review()) " Phenotype lists retained cell types, including Panel undetected (the endocrine"
                        else " Phenotype lists retained cell types, including the Unclassified family (the endocrine",
                        " and exocrine classes are left out);",
                        " Marker+ lists every panel marker, all 31 being measured in every donor, a cell counting as",
@@ -1896,13 +1896,14 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
       mat <- matrix(NA_real_, nrow = nrow(donors), ncol = length(cell_types), dimnames = list(row_lab, cell_types))
       mat[cbind(match(dv$case_id, donors$case_id), match(dv$cell_type, cell_types))] <- dv$value
       # No values in the cells (owner, 2026-10-27: "no values"); hover gives each one.
+      # The color range ends at the 95th percentile of the values (owner, 2026-11-24: one donor's CD8a, z 3.7 when
+      # 95 % of the values are within 1.1, washed out every other cell); values beyond it show at full color and the
+      # hover gives each true value.
+      lim <- enrichment_color_limit(mat, symmetric = region == "peri")
       if (region == "peri") {
-        z_abs_max <- max(abs(mat), na.rm = TRUE)
-        if (!is.finite(z_abs_max) || z_abs_max == 0) z_abs_max <- 1
-        colorscale <- list(c(0, "#2166AC"), c(0.5, "#FFFFFF"), c(1, "#B2182B")); zmin <- -z_abs_max; zmax <- z_abs_max
+        colorscale <- list(c(0, "#2166AC"), c(0.5, "#FFFFFF"), c(1, "#B2182B")); zmin <- -lim$limit; zmax <- lim$limit
       } else {
-        zmax <- max(mat, na.rm = TRUE); if (!is.finite(zmax) || zmax == 0) zmax <- 0.1
-        colorscale <- list(c(0, "#FFFFFF"), c(0.5, "#FDB863"), c(1, "#B2182B")); zmin <- 0
+        colorscale <- list(c(0, "#FFFFFF"), c(0.5, "#FDB863"), c(1, "#B2182B")); zmin <- 0; zmax <- lim$limit
       }
       label <- enrich_measure_label()
       # Lines between the status groups.
@@ -1913,7 +1914,10 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
       plot_ly(x = phenotype_text(colnames(mat)), y = rownames(mat), z = mat, type = "heatmap", colorscale = colorscale,
               zmin = zmin, zmax = zmax,
               hovertemplate = paste0("%{x}<br>Donor %{y}<br>", label, " = %{z:.4f}<extra></extra>"),
-              colorbar = list(title = list(text = if (region == "peri") "z" else "Proportion",
+              colorbar = list(title = list(text = paste0(if (region == "peri") "z" else "Proportion",
+                                                         if (lim$clipped > 0) paste0("<br>(", lim$clipped,
+                                                           " beyond ", if (region == "peri") "\u00b1" else "",
+                                                           signif(lim$limit, 2), ")") else ""),
                                            font = fonts$colorbar_title), tickfont = fonts$axis_tick)) %>%
         layout(font = fonts$global, title = list(text = paste0(label, " by donor"), font = fonts$title),
                shapes = shapes,
