@@ -352,12 +352,15 @@ class Channels:
 def process(out: Path, tag: str, force: bool = False, dest_dir: Path | None = None) -> dict:
     dest = (dest_dir or CT.typing_dir(out) / 'redsea') / f'{tag}.parquet'
     rec_path = dest.with_suffix('.json')
-    if dest.exists() and rec_path.exists() and not force:
-        log(tag, 'done already')
-        return json.loads(rec_path.read_text())
-    t_all = time.time()
     entry = CT.manifest(out)[tag]
     names = CT.channels(out, entry['entry_id'])
+    if dest.exists() and rec_path.exists() and not force:
+        rec = json.loads(rec_path.read_text())
+        if rec.get('channels') != names:
+            raise ValueError(f'{tag}: cached measurements use superseded channel names. Rebuild the measurement run on the verified acquisition planes.')
+        log(tag, 'done already')
+        return rec
+    t_all = time.time()
     img = Channels(entry['image_path'])
     if img.shape[0] != len(names):
         raise SystemExit(f'{tag}: image has {img.shape[0]} channels, QuPath entry names {len(names)}')
@@ -458,12 +461,31 @@ def process(out: Path, tag: str, force: bool = False, dest_dir: Path | None = No
     flags = qc['qc_flags'].astype(str)
     ok = (qc['qc_analysis_eligible'].to_numpy()
           & ~flags.str.contains('raster_area_mismatch|cell_area_below_min').to_numpy())
+    reference_names = dict(zip(names, names))
+    if CT.physical_channel_source(entry):
+        # An older exported QuPath table can still carry the original reversed labels.
+        # Determine its order from both raw raster means on matched cell UUIDs.
+        pair = ['PDPN', 'HLADR']
+        match = np.empty((2, 2))
+        for i, physical in enumerate(pair):
+            for j, stored in enumerate(pair):
+                a = uncorr[ok, names.index(physical)]
+                b = q[f'Cell: {stored}: Mean'].to_numpy(float)[ok]
+                valid = np.isfinite(a) & np.isfinite(b)
+                match[i, j] = np.corrcoef(a[valid], b[valid])[0, 1]
+        assigned = np.argmax(match, axis=1)
+        if (not np.isfinite(match).all() or len(set(assigned)) != 2
+                or np.any(match.max(axis=1) < ALIGN_MIN_R)
+                or np.any(np.ptp(match, axis=1) < 0.1)):
+            raise ValueError(f'{tag}: ambiguous raw PDPN/HLADR measurement columns {match}')
+        reference_names.update({m: pair[j] for m,j in zip(pair, assigned)})
     align = {}
     for k, c in enumerate(names):
-        a, b = uncorr[ok, k], q[f'Cell: {c}: Mean'].to_numpy(float)[ok]
+        a, b = uncorr[ok, k], q[f'Cell: {reference_names[c]}: Mean'].to_numpy(float)[ok]
         f = np.isfinite(a) & np.isfinite(b)
         r = float(np.corrcoef(a[f], b[f])[0, 1]) if f.sum() > 2 else float('nan')
-        align[c] = {'r': r, 'median_ratio': float(np.nanmedian(a[f] / np.where(b[f] > 0, b[f], np.nan)))}
+        align[c] = {'r': r, 'reference_column': reference_names[c],
+                    'median_ratio': float(np.nanmedian(a[f] / np.where(b[f] > 0, b[f], np.nan)))}
     bad = {c: v for c, v in align.items() if not v['r'] >= ALIGN_MIN_R}
     if bad:
         raise SystemExit(f'{tag}: raster means disagree with QuPath on {bad}')
