@@ -21,14 +21,16 @@ test_that("trajectory joins curated donor metadata by normalized case ID without
 
 test_that("historical HbA1c sentinels and blank metadata remain unavailable", {
   path <- tempfile(fileext = ".csv")
-  writeLines(c("case_id,sex,HbA1c_percent,n_aab,t1d_duration_years",
-               "1, ,0,0,0",
-               "2,Female,-1,1,1",
-               "3,Male,5.1,2,2"), path)
+  writeLines(c("case_id,sex,HbA1c_percent,n_aab,t1d_duration_years,BMI_percentile,age_group",
+               "1, ,0,0,0,,",
+               "2,Female,-1,1,1,Inf,",
+               "3,Male,5.1,2,2,51,"), path)
   d <- trajectory_donor_metadata(path)
   expect_identical(d$HbA1c_percent, c(NA_real_, NA_real_, 5.1))
   expect_true(is.na(d$gender[1]))
   expect_equal(trajectory_donor_display(d, "gender")[1], "Unavailable")
+  expect_identical(d$BMI_percentile, c(NA_real_, NA_real_, 51))
+  expect_type(d$age_group, "character")
   expect_equal(d$n_aab[1], 0)
   expect_equal(d$t1d_duration_years[1], 0)
 })

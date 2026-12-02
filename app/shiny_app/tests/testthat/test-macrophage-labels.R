@@ -7,7 +7,7 @@
               "phenotype_choices_named", "extract_phenotype_from_column", "phenotype_label_html",
               "PHENOTYPE_DISPLAY_NAMES", "MACROPHAGE_MARKERS", "MACROPHAGE_KEY_PATTERN",
               "macrophage_collapse", "phenotype_members", "macrophage_collapse_comp", "remap_macrophage_selection",
-              "macrophage_marker_checkboxes", "TOP_MARKER_LABELS", "TOP_MARKER_BASE", "CD45_RULE_LABEL",
+              "macrophage_marker_checkboxes", "bind_macrophage_marker_inputs", "TOP_MARKER_LABELS", "TOP_MARKER_BASE", "CD45_RULE_LABEL",
               "CD45_TOP_MARKER_LABEL", "TOP_MARKER_ORDER", "top_marker_labels",
               "PHENOTYPE_GROUP_ORDER", "PHENOTYPE_GROUP_AGGREGATES", "phenotype_group", "is_phenotype_aggregate",
               "phenotype_aggregate_members", "phenotype_aggregates_for", "phenotype_groups_split",
@@ -317,4 +317,22 @@ test_that("v16: CD45+ is the CD45 rule's class in the Immune group; CD45+ (top m
   expect_equal(env$phenotype_text(c("CD45+", "CD45+ (top marker)")), c("CD45\u207a", "CD45\u207a (top marker)"))
   expect_equal(env$extract_phenotype_from_column("enrich_z_CD45plus_(top_marker)"), "CD45+ (top marker)")
   expect_equal(env$extract_phenotype_from_column("prop_CD45+ (top marker)"), "CD45+ (top marker)")
+})
+
+test_that("only a user's click on a macrophage marker checkbox changes the shared setting", {
+  skip_if_not_installed("shiny")
+  env <- .label_env()
+  setting <- shiny::reactiveVal("LGALS3")
+  mod <- function(id) shiny::moduleServer(id, function(input, output, session) {
+    env$bind_macrophage_marker_inputs(input, session, c("a", "b"), setting)
+  })
+  shiny::testServer(mod, args = list(), {
+    # the checkbox's own value (reported again whenever a re-rendered copy binds) is not a user action
+    session$setInputs(a = character(0))
+    expect_identical(setting(), "LGALS3")
+    session$setInputs(a_user = character(0))
+    expect_identical(setting(), character(0))
+    session$setInputs(b_user = "LGALS3")
+    expect_identical(setting(), "LGALS3")
+  })
 })

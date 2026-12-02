@@ -1003,8 +1003,12 @@ macrophage_marker_checkboxes <- function(input_id, selected = character(0), labe
 bind_macrophage_marker_inputs <- function(input, session, ids, setting) {
   for (id in ids) local({
     id <- id
-    shiny::observeEvent(input[[id]], {
-      v <- MACROPHAGE_MARKERS[MACROPHAGE_MARKERS %in% (input[[id]] %||% character(0))]
+    # Only the user's own clicks (www/phenotype-groups.js sets <id>_user) change the setting. The checkbox's own
+    # value also reports whenever a re-rendered or updated copy binds, with whatever it was drawn with, and that
+    # stale echo made the copies overwrite each other in an endless loop.
+    user_id <- paste0(id, "_user")
+    shiny::observeEvent(input[[user_id]], {
+      v <- MACROPHAGE_MARKERS[MACROPHAGE_MARKERS %in% (input[[user_id]] %||% character(0))]
       if (!identical(v, setting())) setting(v)
     }, ignoreNULL = FALSE, ignoreInit = TRUE)
   })

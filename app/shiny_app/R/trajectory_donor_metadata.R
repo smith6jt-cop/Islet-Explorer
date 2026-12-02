@@ -42,8 +42,13 @@ trajectory_donor_metadata <- function(path = data_path("donor_metadata.csv")) {
       toupper(as.character(d[[field]]))])
   }
   categories <- c("age_group", "gender", "race_ethnicity")
+  for (field in intersect(categories, names(d))) d[[field]] <- as.character(d[[field]])
   numeric_fields <- setdiff(unname(TRAJ_DONOR_FIELDS), c(categories, flags))
-  for (field in intersect(numeric_fields, names(d))) d[[field]] <- suppressWarnings(as.numeric(d[[field]]))
+  for (field in intersect(numeric_fields, names(d))) {
+    value <- suppressWarnings(as.numeric(d[[field]]))
+    value[!is.finite(value)] <- NA_real_
+    d[[field]] <- value
+  }
   # Older exports encode unmeasured HbA1c as zero. Zero duration and zero
   # antibodies are valid values and are preserved.
   if ("HbA1c_percent" %in% names(d)) {
