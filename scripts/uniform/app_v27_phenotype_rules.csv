@@ -15,4 +15,4 @@ all,Fibroblast,,,,Fibroblast phenotype supported by mesenchymal marker evidence 
 all,Endothelium Blood Vessel,,,,Vascular endothelial phenotype supported by vessel-associated marker and spatial evidence.
 all,Neural,,,,Neural phenotype supported by neural marker and nerve-associated spatial evidence.
 all,Endothelium Lymphatic,,,,Lymphatic endothelial phenotype supported by marker and lymphatic spatial evidence.
-all,Panel undected,,,,No typing marker exceeded its assigned threshold. These cells are included in the cohort and excluded from trajectory features.
+all,Panel undetected,,,,No typing marker exceeded its assigned threshold. These cells are included in the cohort and excluded from trajectory features.

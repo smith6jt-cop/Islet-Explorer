@@ -9,7 +9,7 @@ import pandas as pd
 import review_project as review
 from recluster_residuals import HORMONES, STRUCTURES, constraints
 
-UNDETECTED = "Panel undected"
+UNDETECTED = "Panel undetected"
 CONFLICT = "Conflicting markers - excluded"
 REASON = "conflicting_markers"
 # These are the approved v25 named types. Tissue is solely an anatomical starting class.

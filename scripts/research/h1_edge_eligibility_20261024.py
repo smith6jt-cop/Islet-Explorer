@@ -168,7 +168,11 @@ def process(args):
     if receipt['status'] != 'pass':
         raise ValueError(f'{tag}: classifier fit did not pass')
     for p in (paths[4], paths[8]):
-        if sha256(p) != receipt['outputs'][str(p.resolve())]:
+        # A component build can copy the classifier to a new root. Its receipt
+        # still names the original path; require the same filename and digest.
+        expected = [digest for source, digest in receipt['outputs'].items()
+                    if Path(source).name == p.name]
+        if len(expected) != 1 or sha256(p) != expected[0]:
             raise ValueError(f'{tag}: classifier/report no longer matches source receipt')
     plane = json.loads(paths[5].read_text())
     ds = float(plane['downsample'])

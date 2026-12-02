@@ -281,9 +281,9 @@ def endocrine_object_metadata(run: Path, report_path: Path | None, rows: list[di
 # ------------------------------------------------------------------------------------------- the label
 def read_app_identity(run: Path, tag: str, columns: list[str] | None = None,
                       identity_dir: Path | None = None) -> pd.DataFrame:
-    """Read the saved assignments using current macrophage subclass names."""
+    """Read the saved assignments using current phenotype names."""
     frame = pd.read_parquet((identity_dir or run / 'typing' / 'identity') / f'{tag}.parquet', columns=columns)
-    frame['label'] = frame['label'].astype(object).replace(CT.LEGACY_MACROPHAGE_LABELS)
+    frame['label'] = frame['label'].astype(object).replace({**CT.LEGACY_MACROPHAGE_LABELS, 'Panel undected': 'Panel undetected'})
     return frame
 
 

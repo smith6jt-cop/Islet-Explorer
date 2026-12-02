@@ -40,7 +40,7 @@ FIXED = {'Beta cell': 'Endocrine Beta', 'Alpha cell': 'Endocrine Alpha', 'Delta 
          'CD8a Tcell': 'T Cell CD8a⁺', 'CD4 Tcell': 'T Cell CD4⁺', 'T cell': 'T Cell', 'B cell': 'B Cell',
          'Immune': 'Immune', 'CD45+': 'CD45⁺', 'Hematopoietic CD45+': 'Hematopoietic CD45⁺', 'Hematopoietic CD45-': 'Hematopoietic CD45⁻', 'CD45+ (top marker)': 'CD45⁺ (top marker)',
          'Exocrine': 'Exocrine'}
-COLORS = {'Panel undected': '#3A3A3A', 'Conflicting markers - excluded': '#B8860B',
+COLORS = {'Panel undetected': '#3A3A3A', 'Conflicting markers - excluded': '#B8860B',
           'T Cell CD8a⁺': '#E41A1C', 'T Cell CD4⁺': '#FF7F00', 'T Cell': '#F781BF', 'B Cell': '#FFFF33',
           'Macrophage Gal3⁺': '#0085FF', 'Macrophage Gal3⁻': '#76A7D1',
           'Immune': '#1B9E77', 'CD45⁺': '#1B9E77', 'Hematopoietic CD45⁺': '#1B9E77',
@@ -90,6 +90,7 @@ def identity_tables(run: Path, t: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     d = pd.read_parquet(run / 'typing' / 'identity' / f'{t}.parquet', columns=['object_id', 'label', 'excluded_reason']
                         + IDENTITY_META)
     typed = d[d['label'] != 'Excluded'].copy()
+    typed['label'] = typed['label'].replace({'Panel undected': 'Panel undetected'})
     name = typed['label'].map(display)
     kept = (typed['status'] != '') & (typed['label'] == typed['start_class'])   # the cell kept its start class
     name[kept] = typed.loc[kept, 'start_class'] + ' cell - ' + typed.loc[kept, 'status'].map(START_STATUS)

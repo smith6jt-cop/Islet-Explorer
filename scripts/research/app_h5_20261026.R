@@ -1,4 +1,5 @@
-out <- 'output/app_hypotheses_20261026/h5'
+args <- commandArgs(trailingOnly=TRUE)
+out <- if(length(args)) args[[1]] else 'output/app_hypotheses_20261026/h5'
 stopifnot(file.exists(file.path(out,'analysis_specification_before_fit.json')))
 d <- read.csv(file.path(out,'data/donor_measurements.csv'))
 d$donor_status <- factor(d$donor_status,levels=c('ND','Aab+','T1D'))
