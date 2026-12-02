@@ -42,6 +42,43 @@ get_donor_metadata <- function(master) {
   NULL
 }
 
+#' The core+peri phenotype pair table of `comp` (see prep_data()); rebuilt when the macrophage columns are merged
+#' (collapse_prepared_macrophages()).
+build_combined_pairs <- function(comp) {
+  cn <- colnames(comp)
+  peri_cols <- grep("^peri_prop_", cn, value = TRUE)
+  if (length(peri_cols) == 0) return(NULL)
+  rows <- lapply(peri_cols, function(pc) {
+    safe <- sub("^peri_prop_", "", pc)
+    candidates <- unique(c(
+      gsub("plus", "+", gsub("_", " ", safe), fixed = TRUE),
+      gsub("_", " ", safe),
+      gsub("plus", "+", safe, fixed = TRUE),
+      safe
+    ))
+    core_col <- NA_character_; label <- safe
+    for (cand in candidates) {
+      guess <- paste0("prop_", cand)
+      if (guess %in% cn) { core_col <- guess; label <- cand; break }
+    }
+    data.frame(stem = safe, core_col = core_col, peri_col = pc,
+               label = label, stringsAsFactors = FALSE)
+  })
+  out <- dplyr::bind_rows(rows)
+  out <- out[!is.na(out$core_col), , drop = FALSE]
+  out <- out[order(out$label), , drop = FALSE]
+  rownames(out) <- NULL
+  out
+}
+
+#' prepared() with the macrophage labels merged for the checked markers (macrophage_collapse_comp()).
+collapse_prepared_macrophages <- function(pd, markers = character(0)) {
+  if (is.null(pd) || is.null(pd$comp) || !any(grepl(MACROPHAGE_LABEL_PATTERN, sub("^prop_", "", names(pd$comp))))) return(pd)
+  pd$comp <- macrophage_collapse_comp(pd$comp, markers)
+  pd$combined_pairs <- build_combined_pairs(pd$comp)
+  pd
+}
+
 prep_data <- function(master) {
   # Determine which autoantibody columns are available
   aab_cols_targets <- intersect(c("AAb_GADA","AAb_IA2A","AAb_ZnT8A","AAb_IAA","AAb_mIAA"), colnames(master$targets))
@@ -224,7 +261,19 @@ prep_data <- function(master) {
   # Composition by islet
   comp <- master$comp %>% add_islet_key() %>% dplyr::filter(!is.na(islet_key))
   comp <- comp %>% dplyr::select(dplyr::all_of(c("Case ID", "Donor Status")), dplyr::all_of(aab_cols_comp), islet_key, cells_total, Ins_single, Glu_single, Stt_single,
-                          Multi_Pos, Triple_Neg, Ins_any, Glu_any, Stt_any)
+                          Multi_Pos, Triple_Neg, Ins_any, Glu_any, Stt_any, dplyr::any_of("object_class"))
+  # Endocrine object class (uniform root: Islet / EndocrineCluster; Singles are not rows since 2026-10-18). A
+  # root without it holds
+  # islets only. Carried onto the region tables so one app-wide selection filters every table.
+  if (!"object_class" %in% names(comp)) comp$object_class <- "Islet"
+  object_class_of <- dplyr::distinct(comp[, c("Case ID", "islet_key", "object_class")])
+  for (tbl in c("targets_all", "markers_all")) {
+    d <- get(tbl)
+    if (nrow(d) > 0 && !"object_class" %in% names(d)) {
+      d <- safe_left_join(d, object_class_of, by = c("Case ID", "islet_key"), context = paste0(tbl, ":object_class"))
+      assign(tbl, d)
+    }
+  }
   comp <- comp %>% { safe_left_join(., region_areas, by = c("Case ID", "Donor Status", "islet_key"), context = "comp:region_areas") }
 
   # Merge phenotype proportions into comp (H5AD only; NULL from Excel path)
@@ -244,7 +293,7 @@ prep_data <- function(master) {
   }
 
   # Carry the per-islet cell counts onto targets_all so the Microenvironment
-  # mode can honour the "Min cells/islet" filter.
+  # mode can honor the "Min cells/islet" filter.
   #
   # `total_cells_core` / `total_cells_peri` arrive on `comp` via the neighborhood
   # merge above, but `targets_all` is built from the targets sheet with a fixed
@@ -287,10 +336,11 @@ prep_data <- function(master) {
   # which is deliberately NOT in git (741 donors of free-text clinical narrative;
   # `*.xlsx` is gitignored). Only the derived 15-row CSV is committed.
   #
-  # `age` from the H5AD stays the canonical modelling variable — this join adds
-  # `age_years_npod` alongside it rather than overwriting, because donor 112's
-  # nPOD age (3.72) disagrees with the H5AD (3.00) while the other 14 match
-  # exactly. Overwriting would silently shift existing results.
+  # `age` comes from the H5AD and this join adds `age_years_npod` alongside it. On the frozen 15-donor data
+  # donor 112's H5AD age (3.00) disagrees with nPOD (3.72); from the uniform v10 root (owner, 2026-10-22) the
+  # H5AD age is nPOD's, so the two agree. Every other column of the file joins as is (v10 adds height, weight,
+  # BMI percentile, glucose, ICU stay, transit time, pancreas weight, RIN, race/ethnicity, recovery type,
+  # cause of death, ABO group).
   #
   # Absent file is a normal state (Excel fallback path, fresh checkout before the
   # script is run) — skip quietly, every consumer already guards on the columns.
@@ -304,7 +354,7 @@ prep_data <- function(master) {
       # names (gender / Donor Status).
       dm[, setdiff(colnames(dm), c("case_id", "sex", "donor_type")), drop = FALSE]
     }, error = function(e) {
-      message("[prep-data] donor_metadata.csv unreadable: ", e$message); NULL
+      message("event=donor_metadata_load_failed"); NULL
     })
     if (!is.null(donor_meta) && nrow(donor_meta) > 0) {
       # Drop any column the target frame ALREADY has, keeping the existing one.
@@ -342,6 +392,11 @@ prep_data <- function(master) {
     }
   }
 
+  # Biological aggregates must be computed while the original source labels exist.
+  # Display subclasses are consolidated at load_shared_prepared_data(), which is
+  # shared by this development path and the serialized production release path.
+  comp <- add_phenotype_aggregate_columns(comp)
+
   # Combined (core+peri) phenotype pair table. peri_prop_* columns sanitize
   # the phenotype name (spaces -> _, + -> plus) but prop_* columns keep the
   # original label, so a direct stem intersection misses ~half the pairs. Build
@@ -349,32 +404,7 @@ prep_data <- function(master) {
   # column by trying un-sanitization candidates (mirrors the Spatial tab's
   # phenotype_options() resolver). Consumed by mod_plot_server.R Cell
   # Populations selector and raw_df_base() Combined branch.
-  combined_pairs <- (function() {
-    cn <- colnames(comp)
-    peri_cols <- grep("^peri_prop_", cn, value = TRUE)
-    if (length(peri_cols) == 0) return(NULL)
-    rows <- lapply(peri_cols, function(pc) {
-      safe <- sub("^peri_prop_", "", pc)
-      candidates <- unique(c(
-        gsub("plus", "+", gsub("_", " ", safe), fixed = TRUE),
-        gsub("_", " ", safe),
-        gsub("plus", "+", safe, fixed = TRUE),
-        safe
-      ))
-      core_col <- NA_character_; label <- safe
-      for (cand in candidates) {
-        guess <- paste0("prop_", cand)
-        if (guess %in% cn) { core_col <- guess; label <- cand; break }
-      }
-      data.frame(stem = safe, core_col = core_col, peri_col = pc,
-                 label = label, stringsAsFactors = FALSE)
-    })
-    out <- dplyr::bind_rows(rows)
-    out <- out[!is.na(out$core_col), , drop = FALSE]
-    out <- out[order(out$label), , drop = FALSE]
-    rownames(out) <- NULL
-    out
-  })()
+  combined_pairs <- build_combined_pairs(comp)
   if (!is.null(combined_pairs) && nrow(combined_pairs) > 0) {
     message("[prep-data] Built combined core+peri lookup for ", nrow(combined_pairs), " phenotypes")
   }
@@ -384,7 +414,9 @@ prep_data <- function(master) {
     " markers_all=", paste(class(markers_all), collapse='/'),
     " comp=", paste(class(comp), collapse='/'))
   list(core_area = size_area, targets_all = targets_all, markers_all = markers_all,
-       comp = comp, combined_pairs = combined_pairs)
+       comp = comp, combined_pairs = combined_pairs,
+       protein_embedding = master$protein_embedding,
+       composition_embedding = master$composition_embedding)
 }
 
 # Simple NA audit
@@ -427,7 +459,7 @@ load_master_h5ad <- function(path) {
   }
 
   tryCatch({
-    message("[H5AD] Loading enriched H5AD: ", path)
+    message("[H5AD] Loading enriched data")
     ad <- islet_read_h5ad_shared(path)
 
     # Cache ad$uns as R list once (0.2s) instead of per-key bridge crossings (~14s for 62 keys)
@@ -458,7 +490,7 @@ load_master_h5ad <- function(path) {
         phen$islet_key <- gsub("^Islet_Islet_", "Islet_", as.character(phen$base_islet_id))
         phen[, c("Case ID", "islet_key", prop_cols), drop = FALSE]
       } else NULL
-    }, error = function(e) { message("[H5AD] phenotype extraction failed: ", e$message); NULL })
+    }, error = function(e) { message("event=h5ad_phenotype_extract_failed"); NULL })
 
     # Extract donor demographics (one row per donor)
     donor_demographics <- tryCatch({
@@ -472,7 +504,7 @@ load_master_h5ad <- function(path) {
         )
         demo[!duplicated(demo$`Case ID`), , drop = FALSE]
       } else NULL
-    }, error = function(e) { message("[H5AD] demographics extraction failed: ", e$message); NULL })
+    }, error = function(e) { message("event=h5ad_demographics_extract_failed"); NULL })
 
     # Extract neighborhood metrics from .obs (added by compute_neighborhood_metrics.py → build_h5ad_for_app.py)
     neighborhood_df <- tryCatch({
@@ -485,7 +517,7 @@ load_master_h5ad <- function(path) {
         nbr$islet_key <- gsub("^Islet_Islet_", "Islet_", as.character(nbr$base_islet_id))
         nbr[, c("Case ID", "islet_key", nbr_cols), drop = FALSE]
       } else NULL
-    }, error = function(e) { message("[H5AD] neighborhood extraction failed: ", e$message); NULL })
+    }, error = function(e) { message("event=h5ad_neighborhood_extract_failed"); NULL })
 
     message("[H5AD] Loaded: targets=", if (!is.null(targets)) nrow(targets) else 0,
             " markers=", if (!is.null(markers)) nrow(markers) else 0,
@@ -497,9 +529,10 @@ load_master_h5ad <- function(path) {
 
     list(markers = markers, targets = targets, comp = comp, lgals3 = lgals3,
          phenotypes = phenotype_df, donor_demographics = donor_demographics,
-         neighborhood = neighborhood_df)
+         neighborhood = neighborhood_df, protein_embedding = uns[["protein_embedding"]],
+         composition_embedding = uns[["composition_embedding"]])
   }, error = function(e) {
-    message("[H5AD] Failed to load: ", conditionMessage(e))
+    message("event=h5ad_load_failed")
     NULL
   })
 }
@@ -552,14 +585,14 @@ load_master_auto <- function(h5ad_path = NULL, excel_path = master_path) {
   if (!is.null(h5ad_path) && file.exists(h5ad_path)) {
     result <- load_master_h5ad(h5ad_path)
     if (!is.null(result)) {
-      message("[DATA] Using H5AD source: ", h5ad_path)
+      message("[DATA] Using H5AD source")
       return(result)
     }
   }
 
   # Fall back to Excel
   if (file.exists(excel_path)) {
-    message("[DATA] Using Excel source: ", excel_path)
+    message("[DATA] Using Excel source")
     return(load_master(excel_path))
   }
 
@@ -584,34 +617,78 @@ load_prepared_release <- function(root = data_root) {
            ", read ", nrow(out[[name]]), call. = FALSE)
     }
   }
-  message("[DATA] Loaded immutable release summaries from ", root)
+  # A schema-5 release carries the H5AD's embedding records (the Spatial tab's method text reads them, as
+  # prep_data() supplies them in development); a schema-1 release has none.
+  embedding <- islet_read_embedding_metadata(manifest, root)
+  if (!is.null(embedding)) {
+    out$composition_embedding <- embedding$composition_embedding
+    out$protein_embedding <- embedding$protein_embedding
+  }
+  islet_log_event("release_data_loaded")
   out
 }
 
 #' Process-wide prepared data object.
 #'
 #' Production is fail-closed: it must have a complete manifest-backed release.
-#' A repository checkout without a manifest retains the H5AD/Excel development
-#' fallback, but the resulting prepared object is still shared by all sessions.
+#' Development reads H5AD (or Excel) directly from its selected data root,
+#' regardless of whether a manifest happens to be present there.
 load_shared_prepared_data <- function(root = data_root) {
   cache_key <- paste0("prepared::", normalizePath(root, mustWork = FALSE))
   if (!is.null(.islet_backend[[cache_key]])) return(.islet_backend[[cache_key]])
 
-  manifest_exists <- file.exists(islet_manifest_path(root))
-  prepared <- if (manifest_exists) {
+  prepared <- if (islet_is_production()) {
     load_prepared_release(root)
   } else {
-    if (islet_is_production()) {
-      stop("Production requires a manifest-backed data release under ISLET_DATA_ROOT: ",
-           root, call. = FALSE)
-    }
-    message("[DATA] No release manifest; using development H5AD/Excel source")
-    prep_data(load_master_auto(h5ad_path = h5ad_path, excel_path = master_path))
+    message("[DATA] Using development H5AD/Excel source under ", root)
+    prep_data(load_master_auto(h5ad_path = file.path(root, "islet_explorer.h5ad"),
+                               excel_path = file.path(root, "master_results.xlsx")))
   }
 
-  for (name in intersect(c("targets_all", "markers_all", "comp"), names(prepared))) {
-    try(audit_na(prepared[[name]], name), silent = TRUE)
+  # Fail closed rather than filter: a root that still carries an excluded donor
+  # was built before the removal and must not be served.
+  served <- unlist(lapply(intersect(c("comp", "targets_all", "markers_all"), names(prepared)),
+                          function(name) prepared[[name]][["Case ID"]]))
+  excluded <- islet_excluded_donors_in(served)
+  if (length(excluded)) {
+    stop("Data root ", root, " contains excluded donor(s) ", paste(excluded, collapse = ", "),
+         "; select a root built without them (see scripts/excluded_donors.csv).", call. = FALSE)
+  }
+
+  # Production reads serialized summaries without calling prep_data(). Apply the
+  # same presentation taxonomy at this shared boundary, then rebuild the paired
+  # metrics so selectors and core+peri calculations use the projected columns.
+  # Compute biological aggregates before removing their original source leaves.
+  if (is.data.frame(prepared$comp)) {
+    prepared$comp <- add_phenotype_aggregate_columns(prepared$comp)
+    prepared$comp <- unclassified_collapse_comp(prepared$comp)
+    prepared$comp <- add_phenotype_aggregate_columns(prepared$comp)
+    prepared$combined_pairs <- build_combined_pairs(prepared$comp)
+  }
+
+  if (!islet_is_production()) {
+    for (name in intersect(c("targets_all", "markers_all", "comp"), names(prepared))) {
+      try(audit_na(prepared[[name]], name), silent = TRUE)
+    }
   }
   .islet_backend[[cache_key]] <- prepared
+  prepared
+}
+
+
+#' Keep only the selected endocrine-object classes in every per-object table of a prepared list.
+#' `classes` NULL keeps everything; an empty selection keeps nothing.
+filter_prepared_by_object_class <- function(prepared, classes) {
+  if (is.null(prepared) || is.null(classes)) return(prepared)
+  # Frozen islet-only releases predate the object_class column.
+  legacy_islets <- !is.null(prepared$comp) && !"object_class" %in% names(prepared$comp)
+  for (tbl in c("comp", "targets_all", "markers_all")) {
+    d <- prepared[[tbl]]
+    if (!is.null(d) && "object_class" %in% names(d)) {
+      prepared[[tbl]] <- d[d$object_class %in% classes, , drop = FALSE]
+    } else if (legacy_islets && !is.null(d) && !"Islet" %in% classes) {
+      prepared[[tbl]] <- d[FALSE, , drop = FALSE]
+    }
+  }
   prepared
 }

@@ -1,8 +1,6 @@
 # Pseudotime x-axis extent, derived in ONE place so the scatter and the strip heatmap
-# stacked directly beneath it always share an x-extent. The scatter jitters points by
-# ±1.2% of the domain and widens its axis by that much rather than clamping (clamping
-# piled the outermost ~1.2% of points onto the endpoints), so the heatmap must be widened
-# by the same margin or the two panels no longer line up.
+# stacked directly beneath it always share an x-extent. Tied x positions can spread
+# within the domain by up to 1.2% of its width. Both panels reserve the same edge margin.
 #
 # Returns:
 #   dom    — the data domain, used for BINNING (bins must cover data, not padding)
@@ -11,8 +9,12 @@
 traj_pt_extent <- function(pt, jitter_frac = 0.012) {
   # suppressWarnings: an all-NA pt column makes range() emit "no non-missing arguments"
   # and return c(Inf, -Inf); the is.finite guard below is the intended handling.
-  dom <- suppressWarnings(range(pt, na.rm = TRUE))
-  if (!all(is.finite(dom)) || diff(dom) <= 0) dom <- c(0, 1)
+  dom <- suppressWarnings(range(pt[is.finite(pt)]))
+  if (!all(is.finite(dom))) dom <- c(0, 1)
+  if (diff(dom) == 0) {
+    half <- max(0.05, abs(dom[1]) * 0.05)
+    dom <- c(max(0, dom[1] - half), dom[2] + half)
+  }
   j <- diff(dom) * jitter_frac
   list(dom = dom, jitter = j, lim = c(dom[1] - j, dom[2] + j))
 }
@@ -42,12 +44,13 @@ traj_pt_extent <- function(pt, jitter_frac = 0.012) {
 # reintroduce the axis-instability defect (docs/trajectory.md), which was the
 # axis moving as a side effect of changing the Y-axis FEATURE -- that still
 # cannot happen, and is regression-tested.
-traj_pseudotime_column <- function(obs, cell_range = c(1, Inf)) {
+traj_pseudotime_column <- function(obs, cell_range = c(TRAJ_MIN_CELLS, Inf)) {
   lo <- cell_range[1]; hi <- cell_range[2]
-  # scanpy DPT is primary. The destiny implementation is the fallback if scanpy
+  # Every object with at least TRAJ_MIN_CELLS core cells is fitted, whatever its class; the rest get no
+  # pseudotime. scanpy DPT is primary. The destiny implementation is the fallback if scanpy
   # is unreachable from reticulate. PAGA/ForceAtlas2 is the two-dimensional graph
   # card; it is not the pseudotime algorithm itself.
-  bp <- paga_result(lo, hi)
+  bp <- compute_scanpy_pseudotime(lo, hi)
   engine <- "scanpy diffusion pseudotime"
   if (is.null(bp)) {
     bp <- compute_barlow_pseudotime(lo, hi)
@@ -67,7 +70,29 @@ traj_pseudotime_column <- function(obs, cell_range = c(1, Inf)) {
   out <- bp$pseudotime[match(ids, bp$islet_id)]
   attr(out, "engine") <- engine
   attr(out, "n_islets") <- sum(is.finite(out))
+  attr(out, "features") <- attr(bp, "features")
+  attr(out, "root_islet_id") <- attr(bp, "root_islet_id")
+  attr(out, "root_method") <- attr(bp, "root_method")
+  attr(out, "n_without_inputs") <- attr(bp, "n_without_inputs")
   out
+}
+
+#' One provenance line naming the graph inputs a pseudotime was fitted on, by region, in display names.
+#' `features` are the fitted input names ("core_Beta cell", "peri_Exocrine", ...) the engine reports.
+trajectory_inputs_text <- function(features) {
+  features <- as.character(features %||% character(0))
+  features <- features[!is.na(features) & grepl("^(core|peri|combined)_", features)]
+  if (!length(features)) return("Trajectory inputs: not reported by the pseudotime engine")
+  region <- sub("_.*$", "", features)
+  label <- phenotype_text(sub("^(core|peri|combined)_", "", features))
+  part <- function(key, title) {
+    if (!any(region == key)) return(NULL)
+    sprintf("%s (%d): %s", title, sum(region == key), paste(label[region == key], collapse = ", "))
+  }
+  paste0("Trajectory inputs: log1p(count or summed overlap / core endocrine cells) per class | ",
+         paste(c(part("core", "core"), part("peri", "20 µm peri-islet band"), part("combined", "core + peri")), collapse = " | "),
+         " | endocrine classes in the core only, exocrine in the peri-islet band only,",
+         " macrophages by Gal3; Panel undetected and excluded cells are not inputs")
 }
 
 apply_pt_scale <- function(df, pt_scale) {
@@ -83,15 +108,103 @@ apply_pt_scale <- function(df, pt_scale) {
   df
 }
 
+# Both PAGA panels use one fitted layout, with independent display colorings.
+PAGA_COLOR_CHOICES <- c("Pseudotime" = "pseudotime", "Donor Status" = "donor_status",
+                       "Leiden Cluster" = "leiden", "Donor" = "case_id",
+                       "Selected Feature" = "feature")
+
+# Join a selected feature by immutable object identity; coloring must never
+# refit, filter or reorder the PAGA cohort. Missing feature values stay missing.
+paga_display_data <- function(d, colour_by, feature_data = NULL, clinical_fields = character()) {
+  if (is.null(d) || !nrow(d)) return(NULL)
+  clinical_fields <- clinical_fields[clinical_fields %in% names(d)]
+  choices <- c(PAGA_COLOR_CHOICES, clinical_fields)
+  if (!is.character(colour_by) || length(colour_by) != 1L ||
+      is.na(colour_by) || !(colour_by %in% unname(choices))) colour_by <- "pseudotime"
+  d$.key <- trajectory_link_key(d$case_id, sub("^[0-9]+_", "", d$islet_id))
+  title <- names(choices)[match(colour_by, choices)]
+  if (identical(colour_by, "feature")) {
+    d$.colour <- rep(NA_real_, nrow(d))
+    if (!is.null(feature_data) && all(c("combined_islet_id", "value") %in% names(feature_data))) {
+      d$.colour <- feature_data$value[match(d$islet_id, feature_data$combined_islet_id)]
+      if (nrow(feature_data) && "feature_name" %in% names(feature_data) &&
+          !is.na(feature_data$feature_name[1]) && nzchar(feature_data$feature_name[1]))
+        title <- feature_data$feature_name[1]
+    }
+  } else {
+    d$.colour <- d[[colour_by]]
+  }
+  guided <- isTRUE(attr(d, "layout_age_weight") > 0)
+  if (guided && identical(colour_by, "pseudotime")) {
+    d$.colour <- d$age_guided_pseudotime
+    title <- "Age-guided pseudotime"
+  }
+  if (colour_by %in% c("donor_status", "leiden", "case_id")) d$.colour <- as.character(d$.colour)
+  d$.hover <- paste0("Object: ", d$islet_id,
+                     "<br>Donor: ", d$case_id, " (", d$donor_status, ")",
+                     if (guided) "<br>Baseline DPT: " else "<br>Pseudotime: ", round(d$pseudotime, 4),
+                     if (guided) paste0("<br>Age-guided pseudotime: ", round(d$age_guided_pseudotime, 4)) else "",
+                     "<br>Leiden: ", d$leiden,
+                     if (identical(colour_by, "feature")) paste0("<br>", title, ": ",
+                       ifelse(is.finite(d$.colour), round(d$.colour, 4), "Unavailable")) else "")
+  root <- which(d$is_dpt_root %in% TRUE)
+  if (length(root)) d$.hover[root] <- paste0(d$.hover[root], "<br>DPT root")
+  if (colour_by %in% clinical_fields) {
+    shown <- trajectory_donor_display(d, colour_by)
+    d$.hover <- paste0(d$.hover, "<br>", htmltools::htmlEscape(title), ": ", htmltools::htmlEscape(shown))
+    if (is.numeric(d$.colour)) {
+      if (colour_by == "C_peptide_ng_mL" && "C_peptide_censored" %in% names(d))
+        d$.colour[d$C_peptide_censored %in% TRUE] <- NA_real_
+      if (length(unique(d$.colour[is.finite(d$.colour)])) <= 1L) d$.colour <- shown
+    } else {
+      d$.colour <- shown
+    }
+  }
+  list(data = d, colour_by = colour_by, title = title)
+}
+
+# Map the selected measure on the displayed islets. The asinh scale keeps zero and
+# the full upper tail while resolving differences among small positive measurements.
+trajectory_umap_colour <- function(df) {
+  df <- df[is.finite(df$umap_1) & is.finite(df$umap_2) & is.finite(df$value), , drop = FALSE]
+  values <- sort(unique(df$value))
+  if (!length(values)) return(list(data = df))
+  if (length(values) == 1L) {
+    label <- format(values, digits = 5, trim = TRUE)
+    df$.colour <- factor(rep(label, nrow(df)))
+    return(list(data = df, palette = setNames("#8c7188", label)))
+  }
+  unit <- stats::median(abs(df$value[df$value != 0]))
+  df$.colour <- asinh(df$value / unit)
+  limits <- range(df$.colour)
+  ticks <- if (length(values) <= 5) asinh(values / unit) else seq(limits[1], limits[2], length.out = 5)
+  list(data = df, limits = limits, ticks = ticks,
+       labels = format(signif(unit * sinh(ticks), 4), trim = TRUE))
+}
+
+trajectory_donor_summary <- function(obs, pt_scale) {
+  axis <- if (identical(pt_scale, "raw")) obs$pseudotime else obs$pt_rank
+  keep <- is.finite(axis) & !is.na(obs$imageid)
+  if (!any(keep)) return(data.frame())
+  indices <- split(which(keep), as.character(obs$imageid[keep]))
+  do.call(rbind, lapply(indices, function(i) {
+    q <- unname(stats::quantile(axis[i], c(0.25, 0.5, 0.75)))
+    data.frame(case_id = as.character(obs$imageid[i[1]]), donor_status = as.character(obs$donor_status[i[1]]),
+               n_islets = length(i), first_quartile = q[1], median_pt = q[2], third_quartile = q[3])
+  }))
+}
+
 trajectory_server <- function(id, prepared, selected_islet, forced_image, active_tab = reactive("Trajectory"),
                               donor_colors_reactive = reactive(DONOR_COLORS_BRIGHT),
                               remove_outliers = reactive(FALSE),
-                              outlier_threshold = reactive(3.0)) {
+                              outlier_threshold = reactive(3.0), macrophage_markers = reactiveVal(character(0)),
+                              phenotype_palette_name = reactive("High Contrast")) {
   # `remove_outliers` / `outlier_threshold` are accepted but UNUSED: app.R still
   # passes them to every analysis module, and changing that signature is a wider
   # edit than this tab. The Trajectory tab no longer exposes or applies them.
   moduleServer(id, function(input, output, session) {
     ns <- session$ns
+    bind_macrophage_marker_inputs(input, session, "mac_markers", macrophage_markers)
 
     # ---------- H5AD Path Resolution ----------
     resolve_traj_path <- function() {
@@ -111,9 +224,11 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
 
     # ---------- Reactive state ----------
     traj <- reactiveVal(NULL)
+    donor_metadata <- reactive(trajectory_donor_metadata())
     traj_load_attempted <- reactiveVal(FALSE)
-    traj_coord_lookup <- reactiveVal(NULL)
-    traj_plot_registered <- reactiveVal(FALSE)
+    # The fixed cohort includes eligible objects from both physical classes.
+    applied_cell_range <- function() c(TRAJ_MIN_CELLS, Inf)
+    cohort_label <- function() sprintf("objects with %d or more total core cells", TRAJ_MIN_CELLS)
 
     # ---------- Lazy H5AD loader ----------
     observe({
@@ -131,19 +246,22 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       }
 
       ad <- NULL
-      load_err <- NULL
       norm_path <- tryCatch(normalizePath(cur, mustWork = TRUE), error = function(e) cur)
 
       ad <- tryCatch(
-        islet_read_h5ad_shared(norm_path),
+        withProgress(message = "Loading data", value = 0.2, {
+          result <- islet_read_h5ad_shared(norm_path)
+          incProgress(0.7)
+          result
+        }),
         error = function(e) {
-          load_err <<- conditionMessage(e)
+          islet_log_event("trajectory_data_load_failed")
           NULL
         }
       )
 
       if (is.null(ad)) {
-        traj(list(error = sprintf("Failed to read H5AD: %s", norm_path), error_detail = load_err))
+        traj(list(error = "Trajectory data could not be loaded.", error_detail = NULL))
         return()
       }
 
@@ -172,7 +290,7 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       # the live axis is recomputed from the composition feature table.
       cols <- intersect(
         c("combined_islet_id", "base_islet_id", "donor_status", "Case ID",
-          "case_id", "imageid", "age", "gender", "total_cells"),
+          "case_id", "imageid", "age", "gender", "total_cells", "total_cells_core"),
         colnames(obs)
       )
       obs2 <- as.data.frame(obs[, cols, drop = FALSE])
@@ -186,9 +304,8 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
 
       if ("combined_islet_id" %in% names(obs2)) {
         cid <- stringr::str_extract(obs2$combined_islet_id, "^[0-9]{3,4}")
-        islet_num <- stringr::str_extract(obs2$combined_islet_id, "(?<=_Islet_)[0-9]{1,3}")
         obs2$`Case ID` <- dplyr::coalesce(obs2$`Case ID`, cid)
-        obs2$islet_key <- ifelse(!is.na(islet_num), paste0("Islet_", islet_num), NA_character_)
+        obs2$islet_key <- stringr::str_extract(obs2$combined_islet_id, "(?<=_)(Islet|Cluster|Single)_[0-9]+$")
       }
 
       # Normalize donor_status
@@ -216,19 +333,19 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       obs <- tr$obs
       ad  <- tr$adata
 
-      # The cell range is a REACTIVE DEPENDENCY: it defines which islets the
-      # diffusion map is fitted on, so the axis is rebuilt when it moves.
-      rng <- traj_cell_range(input$cell_range, traj_max_islet_cells())
+      # Display choices do not change the cohort used to build the diffusion map.
+      rng <- applied_cell_range()
       pt <- withProgress(
         # Seconds to tens of seconds depending on how many islets are in range.
         # Without a progress bar the tab simply freezes and reads as a hang.
         message = "Computing pseudotime",
-        detail = sprintf("islet-composition diffusion map, %g-%g cells/islet",
-                         rng[1], rng[2]),
+        detail = sprintf("object-composition diffusion map, %s", cohort_label()),
         value = 0.4,
         traj_pseudotime_column(obs, rng))
       pseudotime_engine <- attr(pt, "engine") %||% "unavailable"
       pseudotime_n <- as.integer(attr(pt, "n_islets") %||% 0L)
+      pseudotime_features <- attr(pt, "features")
+      pseudotime_without_inputs <- as.integer(attr(pt, "n_without_inputs") %||% 0L)
       obs$pseudotime <- as.numeric(pt)
 
       # Stable rank axis, computed ONCE over the full selected cell-range cohort.
@@ -254,46 +371,65 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
 
       list(obs = obs, obsm = tr$obsm, uns = tr$uns, var_names = tr$var_names,
            adata = ad, pseudotime_engine = pseudotime_engine,
-           pseudotime_n = pseudotime_n, cell_range = rng)
+           root_islet_id = attr(pt, "root_islet_id"), root_method = attr(pt, "root_method"),
+           pseudotime_n = pseudotime_n, pseudotime_features = pseudotime_features,
+           pseudotime_without_inputs = pseudotime_without_inputs, cell_range = rng)
     })
 
-    # State the actual engine used. This must follow traj_with_pseudotime() rather
-    # than probing PAGA independently, or a destiny fallback would be mislabeled.
-    output$pseudotime_note <- renderUI({
-      rng <- traj_cell_range(input$cell_range, traj_max_islet_cells())
-      tr <- traj_with_pseudotime()
-      engine <- if (is.null(tr) || !is.null(tr$error)) "unavailable" else
-        tr$pseudotime_engine %||% "unavailable"
-      n <- if (is.null(tr) || !is.null(tr$error)) 0L else tr$pseudotime_n %||% 0L
-      if (identical(engine, "unavailable") || n < 1L) {
-        return(div(style = paste0("padding: 7px 9px; border-radius: 4px; font-size: 11px;",
-                                  " line-height: 1.45; color: #8a1c12; background: #fdecea;",
-                                  " border-left: 3px solid #d9534f;"),
-          tags$strong("Pseudotime unavailable. "),
-          "Needs data/barlow_islet_features.csv plus either scanpy or ",
-          "the destiny package."))
+    output$donor_annotation_field <- renderUI({
+      choices <- TRAJ_DONOR_FIELDS[TRAJ_DONOR_FIELDS %in% names(donor_metadata())]
+      if (!length(choices)) return(NULL)
+      selectInput(ns("donor_annotation"), "Donor annotation", choices = choices,
+                  selected = if ("age" %in% choices) "age" else unname(choices[1]))
+    })
+    output$donor_annotation_plot <- renderPlotly({
+      field <- input$donor_annotation
+      if (!islet_valid_scalar_choice(field, TRAJ_DONOR_FIELDS, "trajectory_annotation_invalid"))
+        return(plotly_islet_empty("Donor annotations unavailable"))
+      scale <- input$pt_scale %||% "rank"
+      rows <- trajectory_donor_summary(traj_with_pseudotime()$obs, scale)
+      if (!nrow(rows)) return(plotly_islet_empty("No fitted islets"))
+      rows <- trajectory_join_donor_metadata(rows, donor_metadata())
+      if (!field %in% names(rows)) return(plotly_islet_empty("Donor annotation unavailable"))
+      label <- names(TRAJ_DONOR_FIELDS)[match(field, TRAJ_DONOR_FIELDS)]
+      display <- trajectory_donor_display(rows, field)
+      censored <- rep(FALSE, nrow(rows))
+      if (identical(field, "C_peptide_ng_mL") && "C_peptide_censored" %in% names(rows)) {
+        censored <- rows$C_peptide_censored %in% TRUE & is.finite(rows[[field]])
+        display[censored] <- paste("Below detection limit:", display[censored])
       }
-      method <- if (identical(engine, "scanpy diffusion pseudotime")) {
-        "scanpy diffusion pseudotime; PAGA/ForceAtlas2 is used for the graph card below"
-      } else {
-        "destiny diffusion-pseudotime fallback; the PAGA graph card requires scanpy"
+      continuous <- is.numeric(rows[[field]]) && !startsWith(field, "AAb_")
+      rows$annotation <- if (continuous) rows[[field]] else display
+      rows$symbol <- ifelse(censored, "triangle-down-open", "circle")
+      rows$hover <- paste0("Donor: ", htmltools::htmlEscape(rows$case_id), " (", htmltools::htmlEscape(rows$donor_status), ")",
+                           "<br>", htmltools::htmlEscape(label), ": ", htmltools::htmlEscape(display),
+                           "<br>Median pseudotime: ", signif(rows$median_pt, 3),
+                           "<br>Islets: ", rows$n_islets)
+      if (continuous) rows <- rows[is.finite(rows$annotation), , drop = FALSE]
+      if (!nrow(rows)) return(plotly_islet_empty("No donors have this measurement"))
+      colours <- donor_colors_reactive()
+      p <- plotly::plot_ly()
+      for (status in intersect(names(colours), unique(rows$donor_status))) {
+        d <- rows[rows$donor_status == status, , drop = FALSE]
+        p <- plotly::add_markers(p, x = d$median_pt, y = d$annotation, name = status,
+                                 marker = list(color = unname(colours[status]), size = 10, symbol = d$symbol),
+                                 error_x = list(type = "data", symmetric = FALSE,
+                                                array = d$third_quartile - d$median_pt,
+                                                arrayminus = d$median_pt - d$first_quartile),
+                                 text = d$hover, hoverinfo = "text")
       }
-      div(style = paste0("padding: 7px 9px; border-radius: 4px; font-size: 11px;",
-                         " line-height: 1.45; color: #31556e; background: #eaf3f8;",
-                         " border-left: 3px solid #4477AA;"),
-        tags$strong("The axis is computed on the islets in range, not filtered. "),
-        "Islet composition (core + 20 \u00b5m peri cell-type counts \u00f7 endocrine cells, log), ",
-        sprintf("cosine 15-NN, %s, rooted at the ND-centroid islet \u2014 refitted on %s islets with %g\u2013%g cells. ",
-                method, format(n, big.mark = ","), rng[1], rng[2]),
-        "Moving the range rebuilds it, so pseudotime values shift between ranges by design.")
+      p <- plotly::layout(p, xaxis = list(title = if (scale == "raw") "Median raw DPT" else "Median pseudotime rank"),
+                         yaxis = list(title = label, type = if (continuous) "linear" else "category",
+                                      automargin = TRUE))
+      plotly_islet_config(p, "trajectory_donor_annotations")
     })
 
     selected_measure_label <- reactive({
-      if (identical(input$traj_y_mode %||% "marker", "ratio")) {
-        region <- switch(input$traj_ratio_region %||% "both",
+      if (identical(input$traj_y_mode %||% "ratio", "ratio")) {
+        region <- switch(input$traj_ratio_region %||% "core",
                          core = "core", peri = "peri", "core + 20 µm peri")
         sprintf("%s — log1p(cells / endocrine cells, %s)",
-                input$traj_ratio_type %||% "(none)", region)
+                phenotype_text(input$traj_ratio_type %||% "(none)"), region)
       } else {
         sprintf("%s — normalized mean marker expression",
                 input$traj_feature %||% "(none)")
@@ -302,52 +438,21 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
 
     trajectory_provenance <- reactive({
       tr <- tryCatch(traj_with_pseudotime(), error = function(e) NULL)
-      rng <- traj_cell_range(input$cell_range, traj_max_islet_cells())
       engine <- if (is.null(tr) || !is.null(tr$error)) "unavailable" else
         tr$pseudotime_engine %||% "unavailable"
       n <- if (is.null(tr) || !is.null(tr$error)) 0L else tr$pseudotime_n %||% 0L
       list(
-        method = sprintf("Pseudotime method: %s", engine),
+        method = paste0("Pseudotime method: ", engine,
+                        if (length(tr$root_islet_id)) paste0(" | Root: ", tr$root_islet_id, " | ", tr$root_method)),
+        features = trajectory_inputs_text(
+          if (is.null(tr) || !is.null(tr$error)) NULL else tr$pseudotime_features),
         scale = sprintf("Pseudotime scale: %s",
                         if (identical(input$pt_scale %||% "rank", "raw"))
                           "raw diffusion pseudotime" else "rank-normalized within fitted cohort"),
-        range = sprintf(paste0("Cells per islet range: %g-%g ",
-                              "(defines the %s-islet cohort used to fit pseudotime)"),
-                        rng[1], rng[2], format(n, big.mark = ",")),
+        range = sprintf("Fitted cohort: %s (%s objects)",
+                        cohort_label(), format(n, big.mark = ",")),
         measure = paste("Selected measure:", selected_measure_label())
       )
-    })
-
-    # A flat line of points at y = 0 must read as "these cells are absent from
-    # most islets", not as a broken axis. No transform can move an exact zero, so
-    # the honest move is to state how much of the plot it accounts for and point
-    # at the two things that actually reduce it: counting peri cells too, and
-    # raising the lower bound of the cell-count range.
-    output$traj_y_note <- renderUI({
-      if (!identical(input$traj_y_mode %||% "marker", "ratio")) return(NULL)
-      ct <- input$traj_ratio_type
-      if (is.null(ct) || !nzchar(ct)) return(NULL)
-      reg <- input$traj_ratio_region %||% "both"
-      rng <- traj_cell_range(input$cell_range, traj_max_islet_cells())
-      z <- traj_ratio_zero_fraction(ct, reg, rng[1], rng[2])
-      if (!is.finite(z)) return(NULL)
-      sev <- if (z >= 0.80) "high" else if (z >= 0.40) "mid" else "low"
-      col <- switch(sev, high = c("#8a1c12", "#fdecea", "#d9534f"),
-                         mid  = c("#6a5200", "#fff8e1", "#f0ad4e"),
-                         low  = c("#31556e", "#eaf3f8", "#4477AA"))
-      alt <- if (identical(reg, "both")) {
-        "Raising the cell-count range's lower bound is the only lever left."
-      } else {
-        "Counting core + peri instead of one region, and raising the cell-count range's lower bound, both reduce it."
-      }
-      div(style = sprintf(paste0("margin: -4px 0 8px; padding: 7px 9px; border-radius: 4px;",
-                                 " font-size: 11px; line-height: 1.45; color: %s;",
-                                 " background: %s; border-left: 3px solid %s;"),
-                          col[1], col[2], col[3]),
-        sprintf("%.0f%% of these islets contain no %s at all, so they sit on a flat line at 0. ",
-                100 * z, ct),
-        if (sev == "high") tags$strong("The trend line over them is close to meaningless. ") else "",
-        alt)
     })
 
     output$traj_feature_selector <- renderUI({
@@ -362,17 +467,25 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       # cannot leave a marker name selected against the ratio data (or vice
       # versa) -- the two namespaces do not overlap and a stale value would
       # silently plot nothing.
-      if (identical(input$traj_y_mode %||% "marker", "ratio")) {
-        types <- barlow_ratio_types()
+      if (identical(input$traj_y_mode %||% "ratio", "ratio")) {
+        region <- input$traj_ratio_region %||% "core"
+        types <- phenotype_selectable(barlow_ratio_types(macrophage_markers(), region))
         if (!length(types)) {
           return(selectInput(ns("traj_ratio_type"), "Select cell type:",
                              choices = c("Composition features unavailable" = ""),
                              selected = ""))
         }
-        sel <- if (!is.null(input$traj_ratio_type) && input$traj_ratio_type %in% types)
-          input$traj_ratio_type else if ("Beta cell" %in% types) "Beta cell" else types[1]
-        return(selectInput(ns("traj_ratio_type"), "Select cell type:",
-                           choices = types, selected = sel))
+        prev <- isolate(input$traj_ratio_type)
+        sel <- if (!is.null(prev) && prev %in% types) prev
+               else if (!is.null(prev) && is_macrophage_label(prev) && any(is_macrophage_label(types)))
+                 types[is_macrophage_label(types)][1]
+               else if ("Beta cell" %in% types) "Beta cell" else types[1]
+        # The macrophage markers (owner, 2026-10-27) sit under the cell type; they set the app-wide setting.
+        return(tagList(
+          selectInput(ns("traj_ratio_type"), "Select cell type:",
+                      choices = phenotype_grouped_choices(types), selected = sel),
+          if (root_has_marker_profile_labels())
+            macrophage_marker_checkboxes(ns("mac_markers"), isolate(macrophage_markers()))))
       }
 
       # Get available features from AnnData
@@ -408,7 +521,7 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       # Note: peri-islet immune/density columns are NOT exposed here as
       # Y-axis features. Users select pseudotime mode (Core / Core+Peri)
       # to incorporate the peri-zone and structural-density signals into
-      # the X-axis (pseudotime) instead, then visualise the associated
+      # the X-axis (pseudotime) instead, then visualize the associated
       # markers (CD3e, CD8a, CD45, CD31, CD34, PDPN, etc.) on Y.
       choices <- list()
       if (length(hormone_markers)  > 0) choices[["Hormone Markers"]]  <- setNames(hormone_markers, hormone_markers)
@@ -427,15 +540,24 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
 
     # ---------- Validate selected feature ----------
     traj_validate <- reactive({
+      y_mode <- input$traj_y_mode %||% "ratio"
+      if (!islet_valid_scalar_choice(y_mode, c("marker", "ratio"),
+                                     "trajectory_mode_invalid")) return(NULL)
       # Ratio mode selects a cell type, which is deliberately NOT in var_names --
       # validating it against the marker list would reject every valid choice.
-      if (identical(input$traj_y_mode %||% "marker", "ratio")) {
+      if (identical(y_mode, "ratio")) {
         ct <- input$traj_ratio_type
-        if (is.null(ct) || !nzchar(ct) || !(ct %in% barlow_ratio_types())) return(NULL)
-        return(list(feature = ct, status = "ready", y_mode = "ratio"))
+        if (is.null(ct)) return(NULL)
+        region <- input$traj_ratio_region %||% "core"
+        if (!islet_valid_scalar_choice(region, BARLOW_RATIO_REGIONS,
+                                       "trajectory_region_invalid")) return(NULL)
+        if (!islet_valid_scalar_choice(ct, barlow_ratio_types(macrophage_markers(), region),
+                                       "trajectory_ratio_invalid")) return(NULL)
+        return(list(feature = ct, status = "ready", y_mode = "ratio",
+                    ratio_region = region))
       }
       selected_feature <- input$traj_feature
-      if (is.null(selected_feature) || !nzchar(selected_feature)) return(NULL)
+      if (is.null(selected_feature)) return(NULL)
 
       adata_path <- resolve_traj_path()
       if (is.null(adata_path) || !file.exists(adata_path)) return(NULL)
@@ -444,7 +566,8 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       if (is.null(adata)) return(NULL)
 
       var_names <- rownames(adata$var)
-      if (!selected_feature %in% var_names) return(NULL)
+      if (!islet_valid_scalar_choice(selected_feature, var_names,
+                                     "trajectory_feature_invalid")) return(NULL)
 
       list(feature = selected_feature, status = "ready")
     })
@@ -480,7 +603,7 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       expression_vals <- if (identical(y_mode, "ratio")) {
         # Barlow Fig 2F: log(# cells / # endocrine cells). Joined by islet_id,
         # which is the same key as `combined_islet_id` here.
-        rv <- barlow_ratio_values(selected_feature, input$traj_ratio_region %||% "both")
+        rv <- barlow_ratio_values(selected_feature, ms$ratio_region)
         if (is.null(rv)) rep(NA_real_, nrow(obs_df))
         else rv$value[match(as.character(obs_df$combined_islet_id), rv$islet_id)]
       } else {
@@ -489,7 +612,7 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
           idx <- which(var_names == selected_feature)
           as.numeric(adata$X[, idx])
         }, error = function(e) {
-          message("[traj_data_clean] Error extracting feature: ", e$message)
+          islet_log_event("trajectory_feature_extract_failed")
           rep(NA_real_, nrow(obs_df))
         })
       }
@@ -522,6 +645,8 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
         value = as.numeric(expression_vals),
         feature_name = selected_feature,
         total_cells = as.integer(obs_df$total_cells),
+        # total_cells_core is the engine cutoff. Legacy core H5ADs store the count in total_cells.
+        cells_core = as.integer(obs_df$total_cells_core %||% obs_df$total_cells),
         stringsAsFactors = FALSE
       )
 
@@ -576,24 +701,6 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       }
 
       # Add spatial coordinates from segmentation data
-      if (!is.null(islet_spatial_lookup)) {
-        result_df$centroid_x_um <- NA_real_
-        result_df$centroid_y_um <- NA_real_
-        result_df$has_spatial <- FALSE
-
-        for (i in seq_len(nrow(result_df))) {
-          annot <- get_islet_annotations(result_df$case_id[i], result_df$islet_key[i])
-          if (!is.null(annot)) {
-            result_df$centroid_x_um[i] <- annot$centroid_x
-            result_df$centroid_y_um[i] <- annot$centroid_y
-            result_df$has_spatial[i] <- TRUE
-          }
-        }
-
-        cat("[traj_data_clean] Added spatial coordinates for",
-            sum(result_df$has_spatial), "islets\n")
-      }
-
       # Filter valid rows
       valid_idx <- which(
         is.finite(result_df$pt) &
@@ -603,7 +710,6 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       )
 
       if (length(valid_idx) == 0) {
-        message("[traj_data_clean] No valid rows after filtering")
         return(NULL)
       }
 
@@ -612,9 +718,9 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       # Enforce the same cell-count cohort used to fit the trajectory. This is
       # intentionally redundant with the NA pseudotime mask and prevents a key
       # mismatch from leaking an out-of-range islet into the plot.
-      cr <- traj_cell_range(input$cell_range, traj_max_islet_cells())
-      if ("total_cells" %in% colnames(result_df)) {
-        tc <- suppressWarnings(as.integer(result_df$total_cells))
+      cr <- applied_cell_range()
+      if ("cells_core" %in% colnames(result_df)) {
+        tc <- suppressWarnings(as.integer(result_df$cells_core))
         result_df <- result_df[is.finite(tc) & tc >= cr[1] & tc <= cr[2], , drop = FALSE]
         if (nrow(result_df) == 0) return(NULL)
       }
@@ -632,9 +738,11 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       # selected cell-range cohort, so it does not shift with the selected
       # feature. Do not re-rank here.
       result_df <- apply_pt_scale(result_df, input$pt_scale %||% "rank")
+      result_df$link_key <- trajectory_link_key(result_df$case_id, result_df$islet_key)
+      if (anyNA(result_df$link_key) || anyDuplicated(result_df$link_key)) {
+        stop("Trajectory islets must have unique donor and islet identities")
+      }
 
-      message("[traj_data_clean] Successfully processed ", nrow(result_df),
-              " observations for ", selected_feature)
       return(result_df)
     })
 
@@ -643,394 +751,163 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       cur <- traj_path
       if (is.null(cur) || !file.exists(cur)) cur <- resolve_traj_path()
       if (is.null(cur) || !file.exists(cur)) {
-        return(tags$div(style = "color:#b00;",
+        return(tags$div(style = "color:var(--islet-danger-fg);",
           "AnnData not found. Place 'adata_ins_root.h5ad' under data/ or scripts/, or set ADATA_PATH."))
       }
       if (!requireNamespace("anndata", quietly = TRUE)) {
-        return(tags$div(style = "color:#b00;",
+        return(tags$div(style = "color:var(--islet-danger-fg);",
           "R package 'anndata' not installed. Install with BiocManager::install('anndata')."))
       }
       tr <- traj_with_pseudotime()
       if (is.null(tr)) {
-        return(tags$div(style = "color:#b00;",
+        return(tags$div(style = "color:var(--islet-danger-fg);",
           "AnnData object not available or H5AD failed to load."))
       }
       if (!is.null(tr$error)) {
-        det <- if (!is.null(tr$error_detail) && nzchar(tr$error_detail)) paste0(" Details: ", tr$error_detail) else ""
         install_hint <- if (grepl("anndata", tr$error, ignore.case = TRUE)) " Install with: BiocManager::install('anndata')" else ""
-        return(tags$div(style = "color:#b00;",
-          sprintf("Trajectory load error: %s%s%s", tr$error, det, install_hint)))
+        return(tags$div(style = "color:var(--islet-danger-fg);",
+          sprintf("Trajectory load error: %s%s", tr$error, install_hint)))
       }
-      jn <- traj_data_clean()
-      nj <- if (is.null(jn)) 0 else nrow(jn)
-      ndist <- if (is.null(jn)) 0 else nrow(dplyr::distinct(jn, case_id, islet_key))
       nfit <- tr$pseudotime_n %||% 0L
+      nfeat <- length(tr$pseudotime_features %||% character(0))
+      nwithout <- tr$pseudotime_without_inputs %||% 0L
       src <- if (!is.null(traj_path) && file.exists(traj_path)) traj_path else cur
 
-      tags$div(style = "color:#555;",
-        sprintf(paste0("Loaded AnnData (%d observations). Composition pseudotime fitted for ",
-                       "%d islets; current measure has %d rows (%d unique islets). Source: %s"),
-                nrow(tr$obs), nfit, nj, ndist, basename(src))
+      tags$div(style = "color: var(--islet-fg-muted); font-size: 12px; margin-bottom: 10px;",
+        title = paste("Source:", basename(src)),
+        sprintf("Endocrine objects: %s total | %s fitted (%d or more total core cells, any class)%s%s",
+          format(nrow(tr$obs), big.mark = ","), format(nfit, big.mark = ","), TRAJ_MIN_CELLS,
+          if (nfeat > 0) sprintf(" | %d composition inputs", nfeat) else "",
+          if (nwithout > 0) sprintf(" | %s with no cell of an input class, not fitted",
+                                    format(nwithout, big.mark = ",")) else "")
       )
     })
 
     # ---------- Trajectory scatter plot ----------
+    # Built with plot_ly() directly (R/plot_figures.R, Plan A Level 2): the ggplot + ggplotly() path cost most of
+    # the step's server time. Optional tie spreading affects only marker positions.
+    # LOESS uses the original coordinates and log1p(cells) weights.
     output$traj_scatter <- renderPlotly({
       df <- traj_data_clean()
       if (is.null(df) || nrow(df) == 0) {
-        return(plotly_islet_empty("No trajectory data available"))
+        tr <- traj()
+        if (is.null(tr) || (is.null(tr$error) &&
+            identical(input$traj_y_mode %||% "ratio", "ratio") &&
+            is.null(input$traj_ratio_type))) {
+          return(trajectory_link_plot(plotly_islet_empty("Loading data"), ns))
+        }
+        return(trajectory_link_plot(plotly_islet_empty("No trajectory data available"), ns))
       }
 
-
-      # Determine color mapping and aesthetics
-      color_by   <- input$traj_color_by %||% "donor_status"
-      size_by    <- input$traj_point_size %||% "uniform"
-      trend_type <- input$traj_show_trend %||% "by_donor"
-      alpha_val  <- 1 - (input$traj_alpha %||% 0.4)
-      point_size <- input$traj_point_size_slider %||% 3.0
-      # 95% CI bands on the LOESS trends (Bodenmiller 2025 Fig 2D/5E convention:
-      # every smoothed trajectory carries a confidence band).
-      show_ci    <- isTRUE(input$traj_trend_ci %||% TRUE)
-
-      # Pseudotime extent, taken from the data rather than assumed to be [0, 1] — on the
-      # "raw" scale the axis is true DPT and does not span [0, 1]. Shared with the strip
-      # heatmap below via traj_pt_extent() so the two panels stay aligned.
-      pt_ext <- traj_pt_extent(df$pt)
-      pt_dom <- pt_ext$dom
-
-      # Always apply jitter — use the kept-rows range as the jitter scale
-      # so ghost points land in the same visual frame.
-      #
-      # Jitter is NOT clamped back into the domain: the previous pmax/pmin
-      # clamp piled roughly the outermost 1.2% of points onto the exact
-      # endpoints (~60 islets per side), producing artificial spikes at both
-      # ends. The axis is widened by the jitter amount instead (see pt_lim).
-      #
-      # set.seed() inside a render function would reset the session-global RNG
-      # stream, so the previous seed is saved and restored around the draw.
-      .seed_saved <- if (exists(".Random.seed", envir = .GlobalEnv)) {
-        get(".Random.seed", envir = .GlobalEnv)
-      } else NULL
-      set.seed(42)
-      jitter_amount_x <- pt_ext$jitter
-      jitter_amount_y <- diff(range(df$value, na.rm = TRUE)) * 0.02
-      df$pt    <- df$pt + runif(nrow(df), -jitter_amount_x, jitter_amount_x)
-      df$value <- df$value + runif(nrow(df), -jitter_amount_y, jitter_amount_y)
-      if (is.null(.seed_saved)) {
-        suppressWarnings(rm(".Random.seed", envir = .GlobalEnv))
-      } else {
-        assign(".Random.seed", .seed_saved, envir = .GlobalEnv)
-      }
-
-      # Plot limits: domain plus the jitter margin, so jittered points are not
-      # clipped and no pile-up appears at the endpoints. The strip heatmap uses the
-      # same padded limits (traj_pt_extent()$lim) so the panels stay aligned.
-      pt_lim <- pt_ext$lim
-
-      # Log-transform cell counts for LOESS weights (raw counts too skewed: median=9, max=1902)
-      df$loess_weight <- log1p(df$total_cells)
-
-      # Create base aesthetic mapping with cell count for hover
-      df$hover_cells <- paste0("Cells: ", df$total_cells)
-      df$click_key <- paste(df$case_id, df$islet_key, sep = "|")
-      aes_mapping <- aes(x = pt, y = value, text = hover_cells, key = click_key)
-
-      # Add color aesthetic
-      if (color_by == "donor_status") {
-        df$donor_status <- factor(df$donor_status, levels = c("ND", "Aab+", "T1D"))
-        aes_mapping$colour <- as.name("donor_status")
-        color_title <- "Donor Status"
-      } else if (color_by == "donor_id") {
-        df$donor_id <- factor(df$donor_id)
-        aes_mapping$colour <- as.name("donor_id")
-        color_title <- "Donor ID"
-      } else if (startsWith(color_by, "leiden_") && color_by %in% colnames(df)) {
-        # Sort factor levels numerically so legend reads 0,1,2,... instead of 0,1,10,11
+      color_by <- input$traj_color_by %||% "donor_status"
+      # A Leiden column absent from df (e.g. the Excel fallback) colors by donor status instead.
+      if (startsWith(color_by, "leiden_") && !color_by %in% colnames(df)) color_by <- "donor_status"
+      if (color_by == "donor_id") {
+        lv <- levels(factor(df$donor_id))
+        colours <- if (length(lv) <= 12) {
+          setNames(RColorBrewer::brewer.pal(min(12, max(3, length(lv))), "Paired")[seq_along(lv)], lv)
+        } else setNames(grDevices::rainbow(length(lv), s = 0.8, v = 0.8), lv)
+        colour_label <- "Donor ID"
+      } else if (startsWith(color_by, "leiden_")) {
+        # Levels in numeric order, so the hover reads 0, 1, 2, ... rather than 0, 1, 10, 11.
         lvl_vals <- unique(stats::na.omit(df[[color_by]]))
         num_vals <- suppressWarnings(as.numeric(lvl_vals))
-        sorted_lvls <- if (!any(is.na(num_vals))) lvl_vals[order(num_vals)] else sort(lvl_vals)
-        df[[color_by]] <- factor(df[[color_by]], levels = sorted_lvls)
-        aes_mapping$colour <- as.name(color_by)
-        color_title <- paste("Leiden", sub("^leiden_", "res ", color_by))
-      } else if (startsWith(color_by, "leiden_")) {
-        # Column not present in df (e.g., Excel fallback) — fall back to donor_status
-        df$donor_status <- factor(df$donor_status, levels = c("ND", "Aab+", "T1D"))
-        aes_mapping$colour <- as.name("donor_status")
-        color_title <- "Donor Status"
-        color_by <- "donor_status"
-      }
-
-      # Add size aesthetic if not uniform
-      if (size_by != "uniform") {
-        if (size_by == "islet_diam_um" && "islet_diam_um" %in% colnames(df)) {
-          if (!all(is.na(df$islet_diam_um))) {
-            aes_mapping$size <- as.name("islet_diam_um")
-          }
-        } else if (size_by == "total_cells" && "total_cells" %in% colnames(df)) {
-          df$size_cells <- sqrt(df$total_cells)
-          aes_mapping$size <- as.name("size_cells")
-        }
-      }
-
-      # Create plot
-      g <- ggplot(df, aes_mapping)
-      if (size_by == "uniform") {
-        g <- g + geom_point(alpha = alpha_val, size = point_size, stroke = 0)
+        lv <- as.character(if (!any(is.na(num_vals))) lvl_vals[order(num_vals)] else sort(lvl_vals))
+        colours <- setNames(if (length(lv) <= 12) {
+          RColorBrewer::brewer.pal(max(3, min(12, length(lv))), "Set3")[seq_len(length(lv))]
+        } else scales::hue_pal()(length(lv)), lv)
+        colour_label <- paste("Leiden", sub("^leiden_", "res ", color_by))
       } else {
-        g <- g + geom_point(alpha = alpha_val, stroke = 0)
-      }
-      g <- g +
-        theme_islet() +
-        theme(
-          legend.position = "none",
-          plot.margin = unit(c(5, 5, 5, 5), "pt"),
-          plot.title = element_text(margin = margin(b = 15))
-        )
-
-      # Apply color scales
-      if (color_by == "donor_status") {
-        g <- g + scale_color_manual(
-          values = donor_colors_reactive(),
-          name = color_title, drop = FALSE)
-      } else if (color_by == "donor_id") {
-        df$donor_id <- factor(df$donor_id)
-        n_donors <- length(levels(df$donor_id))
-        if (n_donors <= 12) {
-          colors <- RColorBrewer::brewer.pal(min(12, max(3, n_donors)), "Paired")
-          names(colors) <- levels(df$donor_id)[1:length(colors)]
-        } else {
-          colors <- rainbow(n_donors, s = 0.8, v = 0.8)
-          names(colors) <- levels(df$donor_id)
-        }
-        g <- g + scale_color_manual(values = colors, name = color_title, drop = FALSE)
-      } else if (startsWith(color_by, "leiden_") && color_by %in% colnames(df)) {
-        clust_levels <- levels(df[[color_by]])
-        n_clust <- length(clust_levels)
-        clust_colors <- if (n_clust <= 12) {
-          RColorBrewer::brewer.pal(max(3, min(12, n_clust)), "Set3")[seq_len(n_clust)]
-        } else {
-          scales::hue_pal()(n_clust)
-        }
-        names(clust_colors) <- clust_levels
-        g <- g + scale_color_manual(values = clust_colors, name = color_title, drop = FALSE)
+        color_by <- "donor_status"
+        colours <- donor_colors_reactive()
+        colour_label <- "Donor Status"
       }
 
-      # Size scale
-      if (size_by != "uniform" && size_by == "islet_diam_um" && "islet_diam_um" %in% colnames(df)) {
-        if (!all(is.na(df$islet_diam_um))) {
-          size_range <- c(0.5 * point_size, 2.5 * point_size)
-          g <- g + scale_size_continuous(name = "Islet Diameter (um)", range = size_range, guide = "none")
-        }
-      } else if (size_by == "total_cells" && "size_cells" %in% colnames(df)) {
-        size_range <- c(0.3 * point_size, 3.0 * point_size)
-        g <- g + scale_size_continuous(name = "Cell Count", range = size_range, guide = "none")
-      }
-
-      # Trend lines
-      pt_range <- range(df$pt, na.rm = TRUE)
-
-      if (trend_type == "overall") {
-        g <- g + geom_smooth(method = "loess", se = show_ci, color = "black",
-                             linewidth = 1, fullrange = FALSE, span = 0.75,
-                             inherit.aes = FALSE,
-                             aes(x = pt, y = value, weight = loess_weight))
-      } else if (trend_type == "by_donor") {
-        if ("donor_status" %in% names(df) && !all(is.na(df$donor_status))) {
-          df$donor_status <- factor(df$donor_status, levels = c("ND", "Aab+", "T1D"))
-          trend_colors <- donor_colors_reactive()
-
-          if (color_by == "donor_id" || startsWith(color_by, "leiden_")) {
-            # Use explicit color per-status loop — adding a second scale_color_manual
-            # after a Leiden/donor_id cluster scale would override it and blank out the points.
-            for (status in c("ND", "Aab+", "T1D")) {
-              df_subset <- df[df$donor_status == status & !is.na(df$donor_status), ]
-              if (nrow(df_subset) > 0) {
-                g <- g + geom_smooth(data = df_subset,
-                                     aes(x = pt, y = value, weight = loess_weight),
-                                     inherit.aes = FALSE,
-                                     method = "loess", se = show_ci,
-                                     linewidth = 0.8, show.legend = FALSE, fullrange = FALSE, span = 0.75,
-                                     color = trend_colors[status],
-                                     fill = trend_colors[status], alpha = 0.15)
-              }
-            }
-          } else {
-            g <- g + geom_smooth(
-              method = "loess", se = show_ci,
-              linewidth = 0.8, show.legend = FALSE, fullrange = FALSE, span = 0.75,
-              inherit.aes = FALSE,
-              mapping = aes(x = pt, y = value, group = donor_status,
-                            color = donor_status, weight = loess_weight))
-          }
-        }
-      }
-
-      # Labels
-      # The y-axis label MUST name the quantity, not just the feature: a ratio
-      # and a denoised marker mean are different units on the same plot slot.
-      if (identical(input$traj_y_mode %||% "marker", "ratio")) {
-        selected_feature <- input$traj_ratio_type %||% "Selected cell type"
-        reg <- input$traj_ratio_region %||% "both"
-        metric_label <- sprintf("\u2014 log(cells per endocrine cell, %s)",
-                                switch(reg, core = "core", peri = "peri",
-                                       "core + 20 \u00b5m peri"))
+      # Labels: the y-axis names the quantity, not just the feature (a ratio and a gate-rescaled marker mean are
+      # different units on the same plot slot).
+      if (identical(input$traj_y_mode %||% "ratio", "ratio")) {
+        selected_feature <- phenotype_text(input$traj_ratio_type %||% "Selected cell type")
+        reg <- input$traj_ratio_region %||% "core"
+        metric_label <- sprintf("\u2014 log1p(cells per core endocrine cell, %s)",
+                                switch(reg, core = "core", peri = "peri", "core + 20 \u00b5m peri"))
       } else {
         selected_feature <- input$traj_feature %||% "Selected feature"
         metric_label <- "\u2014 normalized expression (mean per islet, 0\u20131)"
       }
-      x_label <- if ((input$pt_scale %||% "rank") == "raw") {
-        "Pseudotime (raw DPT)"
-      } else {
-        "Pseudotime (rank-normalized)"
-      }
+      x_label <- if ((input$pt_scale %||% "rank") == "raw") "Pseudotime (raw DPT)" else "Pseudotime (rank-normalized)"
+      spread_ties <- isTRUE(input$traj_spread_ties %||% TRUE)
+      y_label <- paste(selected_feature, metric_label)
+      if (spread_ties) y_label <- paste0(y_label, "<br>(ties spread for display)")
 
-      g <- g + labs(
-        x = x_label,
-        y = paste(selected_feature, metric_label),
-        title = NULL
-      ) +
-      coord_cartesian(xlim = pt_lim, ylim = range(df$value, na.rm = TRUE) * c(1, 1) + c(-0.05, 0.05) * diff(range(df$value, na.rm = TRUE)))
-
-      # Convert to plotly with custom data for reliable click handling
-      p <- ggplotly(g, tooltip = c("x", "y", "colour", "text"), source = ns("traj_scatter"))
-      # Strip "colour: black" leak (from overall LOESS line's color="black"
-      # parameter) and collapse duplicate donor_status entries in hover text.
-      p <- strip_plotly_color_leak(p)
-
-      # Store coordinate lookup as fallback for click handling
-      if ("combined_islet_id" %in% colnames(df) && "case_id" %in% colnames(df)) {
-        traj_coord_lookup(data.frame(
-          pt                = df$pt,
-          value             = df$value,
-          case_id           = df$case_id,
-          islet_key         = df$islet_key,
-          combined_islet_id = df$combined_islet_id,
-          donor_status      = df$donor_status,
-          stringsAsFactors  = FALSE
-        ))
-      }
-
-      # Layout and register click events
-      fonts <- plotly_islet_fonts()
-      p <- p %>%
-        layout(
-          showlegend = FALSE,
-          title = NULL,
-          font = fonts$global,
-          margin = list(l = 80, r = 20, t = 30, b = 70, pad = 5),
-          xaxis = list(fixedrange = FALSE, automargin = TRUE, range = pt_lim,
-                       title = list(font = fonts$axis_title),
-                       tickfont = fonts$axis_tick),
-          yaxis = list(fixedrange = FALSE, automargin = TRUE,
-                       title = list(font = fonts$axis_title),
-                       tickfont = fonts$axis_tick),
-          legend = list(font = fonts$legend_text,
-                        title = list(font = fonts$legend_title))
-        ) %>%
-        plotly_islet_config("trajectory_scatter") %>%
-        event_register("plotly_click") %>%
-        islet_click_bridge(ns("traj_native_click"))
-      # Invalidating this flag schedules the click observer for a later reactive
-      # pass, after renderPlotly() has recorded the registered source in the
-      # session. Keeping event_data() dormant until then avoids plotly's deferred
-      # false-positive registration warning.
-      traj_plot_registered(TRUE)
-      p
+      fig <- trajectory_scatter_figure(df, list(
+        color_by = color_by, colours = colours, colour_label = colour_label,
+        spread_ties = spread_ties,
+        size_by = input$traj_point_size %||% "uniform", point_size = input$traj_point_size_slider %||% 3.0,
+        alpha = 1 - (input$traj_alpha %||% 0.4), trend = input$traj_show_trend %||% "by_donor",
+        # 95% CI bands on the LOESS trends (Bodenmiller 2025 Fig 2D/5E convention).
+        show_ci = isTRUE(input$traj_trend_ci %||% TRUE), status_cols = donor_colors_reactive(), ink = islet_ink(),
+        x_label = x_label, y_label = y_label,
+        # The pseudotime extent is shared with the strip heatmap below (traj_pt_extent()), so the two stay aligned.
+        pt_ext = traj_pt_extent(df$pt)))
+      trajectory_link_plot(fig, ns)
     })
 
-    # ---------- Click handler for trajectory scatter ----------
-    # Do not ask plotly for this event while the Trajectory tab (and therefore
-    # its suspended plot output) is still hidden. event_data() schedules its
-    # registration check for the end of the flush, outside suppressWarnings(),
-    # so probing it at startup produces a false warning even though the rendered
-    # plot correctly calls event_register().
-    traj_click_event <- reactive({
+    # One validated selection route for the scatter, UMAPs and both PAGA panels.
+    # PAGA keeps its complete fitted cohort when the selected Y feature is missing.
+    linked_cohort_keys <- reactive({
+      df <- traj_data_clean()
+      keys <- if (is.null(df)) character(0) else df$link_key
+      if (isTRUE(input$paga_show_layout)) {
+        d <- paga_data()
+        if (!is.null(d)) keys <- union(keys, trajectory_link_key(d$case_id, sub("^[0-9]+_", "", d$islet_id)))
+      }
+      keys[!is.na(keys)]
+    })
+    linked_selection_key <- function() {
+      info <- selected_islet()
+      if (is.null(info)) return(NULL)
+      key <- trajectory_link_key(info$case_id, info$islet_key)
+      if (length(key) != 1L || is.na(key)) NULL else key
+    }
+    send_linked_state <- function() {
+      session$sendCustomMessage(ns("linked_state"), list(
+        key = linked_selection_key(), active = identical(active_tab(), "Trajectory")))
+    }
+    observeEvent(input$linked_click, {
       req(identical(active_tab(), "Trajectory"))
-      req(isTRUE(traj_plot_registered()))
-      event_data("plotly_click", source = ns("traj_scatter"))
-    })
-    observeEvent(traj_click_event(), {
-      click_data <- traj_click_event()
-      if (is.null(click_data)) return()
-
-      # Check if segmentation viewer is available
-      if (!SF_AVAILABLE) {
-        showNotification("Segmentation viewer requires the 'sf' package. Install with: install.packages('sf')",
-                         type = "warning", duration = 5)
+      event <- input$linked_click
+      key <- event$key
+      sources <- ns(c("traj_scatter", "traj_umap_donor", "traj_umap_feature", "paga_layout", "paga_layout_right"))
+      if (!is.character(key) || length(key) != 1L || is.na(key) ||
+          !is.character(event$source) || length(event$source) != 1L ||
+          !(event$source %in% sources) || !(key %in% linked_cohort_keys())) {
+        islet_log_validation_failure("trajectory_link_invalid")
+        send_linked_state()
         return()
       }
-
-      if (is.null(islet_spatial_lookup)) {
-        showNotification("Islet spatial lookup data not available", type = "warning", duration = 5)
-        return()
-      }
-
-      cat("[TRAJ CLICK] Received click event\n")
-
-      # --- Priority 1: Parse key (format "case_id|islet_key") ---
-      case_id   <- NULL
-      islet_key <- NULL
-      click_key <- click_data$key
-      if (!is.null(click_key) && length(click_key) > 0 && !is.na(click_key[1]) && nzchar(click_key[1])) {
-        key_parts <- strsplit(as.character(click_key[1]), "\\|")[[1]]
-        if (length(key_parts) >= 2) {
-          case_id   <- key_parts[1]
-          islet_key <- key_parts[2]
-          cat("[TRAJ CLICK] From key:", case_id, islet_key, "\n")
-        }
-      }
-
-      # --- Priority 2: Fallback to customdata ---
-      if (is.null(case_id) || is.null(islet_key)) {
-        custom <- click_data$customdata
-        if (!is.null(custom) && length(custom) >= 2) {
-          case_id   <- custom[[1]]
-          islet_key <- custom[[2]]
-          cat("[TRAJ CLICK] From customdata:", case_id, islet_key, "\n")
-        }
-      }
-
-      # --- Priority 3: Fallback to coordinate lookup ---
-      if (is.null(case_id) || is.null(islet_key) || is.na(case_id) || is.na(islet_key)) {
-        lookup <- traj_coord_lookup()
-        if (!is.null(lookup) && nrow(lookup) > 0) {
-          # Tolerances are scaled to each axis's actual span rather than a flat
-          # 0.01, which only made sense while pt was always rank-normalized to
-          # [0, 1]. On the "raw" DPT scale the span is much narrower, and a
-          # fixed 0.01 would match nearly the whole axis.
-          pt_span  <- diff(range(lookup$pt, na.rm = TRUE))
-          val_span <- diff(range(lookup$value, na.rm = TRUE))
-          if (!is.finite(pt_span)  || pt_span  <= 0) pt_span  <- 1
-          if (!is.finite(val_span) || val_span <= 0) val_span <- 1
-          matches <- which(
-            abs(lookup$pt - click_data$x) < 0.01 * pt_span &
-            abs(lookup$value - click_data$y) < 0.01 * val_span
-          )
-          if (length(matches) > 0) {
-            idx <- matches[1]
-            case_id   <- lookup$case_id[idx]
-            islet_key <- lookup$islet_key[idx]
-            cat("[TRAJ CLICK] From coord lookup:", case_id, islet_key, "\n")
-          }
-        }
-      }
-
-      cat("[TRAJ CLICK] resolved key:", paste(case_id, islet_key, sep = "|"), "\n")
-      # Centroid lookup + zero-pad fallback + donor join + selected_islet() —
-      # shared with the Plot handler and the native-click bridge.
-      select_islet_from_key(case_id, islet_key, prepared, selected_islet)
-    }, ignoreInit = TRUE)
-
-    # macOS-proof native-click bridge (see islet_click_bridge in 00_globals.R).
-    # Fires on a native click even when plotly_click is suppressed by plotly's
-    # click/drag discrimination on macOS.
-    observeEvent(input$traj_native_click, {
-      nc <- input$traj_native_click
-      if (is.null(nc) || is.null(nc$key) || !nzchar(as.character(nc$key)[1])) return()
-      cat("[TRAJ CLICK] native bridge; key:", as.character(nc$key)[1], "\n")
-      parts <- strsplit(as.character(nc$key)[1], "\\|")[[1]]
-      if (length(parts) < 2) return()
+      parts <- strsplit(key, "|", fixed = TRUE)[[1]]
       select_islet_from_key(parts[1], parts[2], prepared, selected_islet)
+      send_linked_state()
+    }, ignoreInit = TRUE)
+    observeEvent(input$linked_ready, { send_linked_state() }, ignoreInit = TRUE)
+    observe({
+      active <- identical(active_tab(), "Trajectory")
+      key <- linked_selection_key()
+      if (active && !is.null(key)) {
+        df <- traj_data_clean()
+        # A transient empty feature selector must not discard a pinned islet.
+        # Once a feature is valid, retain any pin still present in a visible
+        # fitted layout, including PAGA objects missing that feature.
+        if ((!is.null(df) && !(key %in% linked_cohort_keys())) ||
+            (is.null(df) && !isTRUE(input$paga_show_layout) && !is.null(traj_validate()))) {
+          selected_islet(NULL)
+        }
+      }
+      send_linked_state()
+    })
+    observeEvent(input$clear_link_selection, {
+      selected_islet(NULL)
+      send_linked_state()
     })
 
     # ---------- Segmentation viewer panel ----------
@@ -1038,115 +915,12 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       # Only render when Trajectory tab is active to avoid duplicate non-namespaced output IDs
       if (active_tab() != "Trajectory") return(NULL)
       info <- selected_islet()
-      if (is.null(info)) return(NULL)
-
-      # Check if single-cell drill-down data exists for this islet
-      has_cells <- drilldown_available() &&
-        !is.null(load_islet_cells(info$case_id, info$islet_key))
-
-      # Marker choices for color-by dropdown
-      marker_choices <- c("phenotype" = "phenotype")
-      if (has_cells) {
-        cells <- load_islet_cells(info$case_id, info$islet_key)
-        marker_cols <- setdiff(colnames(cells),
-                               c("X_centroid", "Y_centroid", "phenotype", "cell_region",
-                                 "Cell.Area", "Cell Area", "Nucleus.Area", "Nucleus Area"))
-        if (length(marker_cols) > 0) {
-          marker_choices <- c(marker_choices, setNames(marker_cols, marker_cols))
-        }
+      if (is.null(info)) {
+        return(div(style = "min-height: 275px; display: flex; align-items: center; justify-content: center; color: var(--islet-fg-muted);",
+                   "No islet selected"))
       }
-
-      # Build title: "Islet_N (case_id, status, age, sex)"
-      title_detail <- info$case_id
-      if (!is.null(info$donor_status)) title_detail <- paste0(title_detail, ", ", info$donor_status)
-      if (!is.null(info$donor_age) && !is.na(info$donor_age)) title_detail <- paste0(title_detail, ", age ", round(info$donor_age))
-      if (!is.null(info$donor_gender) && !is.na(info$donor_gender) && nzchar(info$donor_gender)) title_detail <- paste0(title_detail, ", ", info$donor_gender)
-
-      div(class = "card", style = "padding: 20px; margin-bottom: 20px; border: 2px solid #0066CC;",
-        # Header: title + close button
-        div(style = "display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;",
-          h4(paste0(info$islet_key, " (", title_detail, ")"),
-             style = "margin: 0; color: #0066CC; font-size: 20px;"),
-          actionButton(ns("clear_segmentation"), "Close", class = "btn btn-sm btn-outline-secondary")
-        ),
-        # Main content: controls sidebar (left) + plot (right)
-        fluidRow(
-          # Left sidebar: all controls
-          column(2,
-            div(style = "padding: 10px; background-color: #f8f9fa; border-radius: 5px;",
-              if (has_cells) {
-                tagList(
-                  h5("Layers", style = "margin-top: 0; font-size: 15px;"),
-                  checkboxInput("drilldown_show_cells", "Single Cells", value = TRUE),
-                  checkboxInput("drilldown_show_peri_boundary", "Peri Boundary", value = TRUE),
-                  checkboxInput("drilldown_show_structures", "Structures", value = TRUE),
-                  hr(style = "margin: 8px 0;"),
-                  conditionalPanel(
-                    condition = "input.drilldown_show_cells",
-                    selectInput("drilldown_color_by", "Color by",
-                                choices = marker_choices, selected = "phenotype"),
-                    selectInput("drilldown_palette", "Phenotype Palette",
-                                choices = c("Original", "High Contrast", "Colorblind Safe", "Maximum Distinction"),
-                                selected = "High Contrast"),
-                    checkboxInput("drilldown_show_peri", "Show peri-islet cells", value = TRUE)
-                  )
-                )
-              } else {
-                tagList(
-                  h5("Legend", style = "margin-top: 0; margin-bottom: 10px; font-size: 15px;"),
-                  div(style = "display: flex; align-items: center; margin-bottom: 8px;",
-                    div(style = "width: 24px; height: 3px; background-color: #0066CC; margin-right: 8px;"),
-                    span("Islet", style = "font-size: 14px;")
-                  ),
-                  div(style = "display: flex; align-items: center; margin-bottom: 8px;",
-                    div(style = "width: 24px; height: 3px; background-color: #00CCCC; margin-right: 8px;"),
-                    span("+20\u00b5m", style = "font-size: 14px;")
-                  ),
-                  div(style = "display: flex; align-items: center; margin-bottom: 8px;",
-                    div(style = "width: 24px; height: 3px; background-color: #CC00CC; margin-right: 8px;"),
-                    span("Nerve", style = "font-size: 14px;")
-                  ),
-                  div(style = "display: flex; align-items: center; margin-bottom: 8px;",
-                    div(style = "width: 24px; height: 3px; background-color: #CC0000; margin-right: 8px;"),
-                    span("Capillary", style = "font-size: 14px;")
-                  ),
-                  div(style = "display: flex; align-items: center; margin-bottom: 8px;",
-                    div(style = "width: 24px; height: 3px; background-color: #00AA00; margin-right: 8px;"),
-                    span("Lymphatic", style = "font-size: 14px;")
-                  )
-                )
-              },
-              hr(style = "margin: 8px 0;"),
-              span(paste("Centroid:", round(info$centroid_x, 0), "/", round(info$centroid_y, 0), "\u00b5m"),
-                   style = "color: #666; font-size: 13px;")
-            )
-          ),
-          # Center: plot
-          column(6,
-            plotOutput("islet_segmentation_view", height = "550px"),
-            div(style = "text-align: right; margin-top: 6px;",
-              downloadButton("dl_islet_segmentation_view", "Download PNG",
-                             class = "btn-sm btn-outline-primary"))
-          ),
-          # Right: composition sidebar
-          column(4,
-            if (has_cells) {
-              conditionalPanel(
-                condition = "input.drilldown_show_cells",
-                div(style = "padding: 12px; background-color: #f8f9fa; border-radius: 5px;",
-                  h5("Cell Composition", style = "margin-top: 0; font-size: 16px;"),
-                  plotOutput("islet_drilldown_summary", height = "300px"),
-                  div(style = "text-align: right; margin-top: 6px;",
-                    downloadButton("dl_islet_drilldown_summary", "Download PNG",
-                                   class = "btn-sm btn-outline-primary")),
-                  tableOutput("islet_drilldown_table"),
-                  uiOutput("islet_drilldown_rules")
-                )
-              )
-            }
-          )
-        )
-      )
+      segmentation_viewer_panel_ui(info, ns("clear_segmentation"), layout = "stacked",
+                                    selected_palette = isolate(phenotype_palette_name()))
     })
 
     # ---------- Clear segmentation viewer ----------
@@ -1194,44 +968,23 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
             colors <- rainbow(n_donors, s = 0.8, v = 0.8)
           }
 
-          # Split into two columns
-          mid_point <- ceiling(n_donors / 2)
-          col1_ids <- donor_ids[1:mid_point]
-          col2_ids <- if (n_donors > mid_point) donor_ids[(mid_point + 1):n_donors] else NULL
-
-          col1_items <- lapply(seq_along(col1_ids), function(i) {
-            div(style = "display: flex; align-items: center; margin-bottom: 6px;",
-              div(style = sprintf("width: 18px; height: 18px; background-color: %s; border-radius: 3px; margin-right: 6px;", colors[i])),
-              span(col1_ids[i], style = "font-size: 14px;")
+          # A compact responsive grid uses available width for several short
+          # columns instead of making the donor legend one tall card section.
+          items <- lapply(seq_along(donor_ids), function(i) {
+            div(style = "display: flex; align-items: center; min-width: 0; gap: 5px;",
+              div(style = sprintf("flex: 0 0 14px; width: 14px; height: 14px; background-color: %s; border-radius: 3px;", colors[i])),
+              span(donor_ids[i], style = "font-size: 13px; white-space: nowrap;")
             )
           })
-
-          col2_items <- if (!is.null(col2_ids)) {
-            lapply(seq_along(col2_ids), function(i) {
-              idx <- mid_point + i
-              div(style = "display: flex; align-items: center; margin-bottom: 6px;",
-                div(style = sprintf("width: 18px; height: 18px; background-color: %s; border-radius: 3px; margin-right: 6px;", colors[idx])),
-                span(col2_ids[i], style = "font-size: 14px;")
-              )
-            })
-          } else {
-            NULL
-          }
-
-          tagList(
-            div(style = "display: flex; gap: 10px;",
-              div(style = "flex: 1;", col1_items),
-              if (!is.null(col2_items)) div(style = "flex: 1;", col2_items)
-            )
-          )
+          div(style = "display: grid; grid-template-columns: repeat(auto-fit, minmax(58px, 1fr)); gap: 5px 8px;", items)
         } else {
-          p("No data available", style = "font-size: 12px; color: #999;")
+          p("No data available", style = "font-size: 12px; color: var(--islet-fg-subtle);")
         }
       } else if (startsWith(color_by, "leiden_")) {
         df <- traj_data_clean()
         if (is.null(df) || !(color_by %in% colnames(df))) {
           return(p("Leiden clusters unavailable (rebuild islet_explorer.h5ad).",
-                   style = "font-size: 12px; color: #999;"))
+                   style = "font-size: 12px; color: var(--islet-fg-subtle);"))
         }
         lvl_vals <- unique(stats::na.omit(df[[color_by]]))
         num_vals <- suppressWarnings(as.numeric(lvl_vals))
@@ -1262,6 +1015,18 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       }
     })
 
+    output$traj_umap_coverage <- renderText({
+      df <- traj_data_clean()
+      if (is.null(df)) return("")
+      n <- sum(is.finite(df$umap_1) & is.finite(df$umap_2))
+      cutoff <- prepared()$composition_embedding$min_core_cells
+      paste0(sprintf("Saved UMAP coordinates for %s of %s displayed trajectory objects.",
+                     format(n, big.mark = ","), format(nrow(df), big.mark = ",")),
+             if (length(cutoff) == 1L && is.finite(as.numeric(cutoff)))
+               sprintf(" The composition UMAP requires at least %d total core cells and a defined endocrine composition.",
+                       as.integer(cutoff)))
+    })
+
     # ---------- UMAP: Donor Status ----------
     traj_umap_donor_plot <- reactive({
       df <- traj_data_clean()
@@ -1274,9 +1039,10 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       }
 
       df$donor_status <- factor(df$donor_status, levels = c("ND", "Aab+", "T1D"))
+      df <- df[islet_umap_order(nrow(df)), , drop = FALSE]  # mixed draw order, as on screen
 
       ggplot(df, aes(x = umap_1, y = umap_2, color = donor_status)) +
-        geom_point(alpha = 0.6, size = 1.0) +
+        geom_point(alpha = 0.9, size = 1.0) +
         scale_color_manual(values = donor_colors_reactive()) +
         scale_x_continuous(expand = expansion(mult = 0.02)) +
         scale_y_continuous(expand = expansion(mult = 0.02)) +
@@ -1287,34 +1053,71 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
         theme(axis.text = element_blank(), axis.ticks = element_blank(),
               panel.grid = element_blank(), axis.line = element_blank())
     })
-    output$traj_umap_donor <- renderPlot({ traj_umap_donor_plot() })
+    # The screen UMAPs are drawn by islet_umap_plotly() (one interleaved trace, outlined points) rather than
+    # ggplotly(), which split the donor-status colors into traces drawn in turn so T1D covered the others. The
+    # ggplot reactives above remain the PNG downloads.
+    interactive_umap <- function(g, source, colour, pal = NULL, legend_title,
+                                 df = traj_data_clean(), colorbar_ticks = list()) {
+      if (is.null(g) || is.null(df) || !nrow(df)) {
+        return(trajectory_link_plot(plotly_islet_empty("No trajectory data available"), ns))
+      }
+      df <- df[is.finite(df$umap_1) & is.finite(df$umap_2), , drop = FALSE]
+      if (!nrow(df)) {
+        return(trajectory_link_plot(plotly_islet_empty("UMAP coordinates not available"), ns))
+      }
+      df$link_hover <- paste0("Donor: ", df$case_id, "<br>Islet: ", df$islet_key,
+        "<br>Status: ", df$donor_status, "<br>Pseudotime: ", signif(df$pt, 3),
+        "<br>", selected_measure_label(), ": ", signif(df$value, 3))
+      df$donor_status <- factor(df$donor_status, levels = c("ND", "Aab+", "T1D"))
+      fonts <- plotly_islet_fonts()
+      axis <- function(title) list(title = list(text = title, font = fonts$axis_title), zeroline = FALSE,
+                                   showgrid = FALSE, showticklabels = FALSE, ticks = "", showline = FALSE)
+      p <- islet_umap_plotly(df, "umap_1", "umap_2", colour, pal, "link_hover", key = "link_key",
+                             source = ns(source), colorbar_title = legend_title,
+                             size = 3.5, colorbar_ticks = colorbar_ticks) %>%  # these plots are smaller than the Spatial UMAPs
+        layout(margin = list(l = 40, r = 15, t = 10, b = 40),
+               font = fonts$global,
+               xaxis = axis("UMAP 1"),
+               yaxis = c(axis("UMAP 2"), list(scaleanchor = "x", scaleratio = 1)),
+               legend = list(font = fonts$legend_text,
+                             title = list(text = legend_title, font = fonts$legend_title))) %>%
+        plotly_islet_config(paste0("trajectory_", source))
+      trajectory_link_plot(p, ns)
+    }
+    output$traj_umap_donor <- renderPlotly({
+      interactive_umap(traj_umap_donor_plot(), "traj_umap_donor", "donor_status", donor_colors_reactive(),
+                       "Donor status")
+    })
     output$dl_umap_donor <- downloadHandler(
       filename = function() islet_png_filename("trajectory_umap_donor"),
       content = function(file) {
         p <- traj_umap_donor_plot(); if (is.null(p)) return()
-        ggplot2::ggsave(file, plot = p,
+        islet_ggsave(file, plot = p,
                         width = ISLET_PNG_DIMS$width, height = ISLET_PNG_DIMS$height,
                         dpi = ISLET_PNG_DIMS$dpi, units = ISLET_PNG_DIMS$units)
       }
     )
 
     # ---------- UMAP: Selected Feature ----------
-    traj_umap_feature_plot <- reactive({
+    output$traj_umap_feature_title <- renderText({
+      card_heading_text(paste("UMAP:", selected_measure_label()))
+    })
+    feature_colours <- reactive({
       df <- traj_data_clean()
+      if (!is.null(df)) trajectory_umap_colour(df)
+    })
+    traj_umap_feature_plot <- reactive({
+      scale <- feature_colours()
+      df <- scale$data
       if (is.null(df) || nrow(df) == 0) return(NULL)
 
-      if (all(is.na(df$umap_1)) || all(is.na(df$umap_2))) {
-        return(ggplot() +
-          annotate("text", x = 0.5, y = 0.5, label = "UMAP coordinates not available", size = ISLET_ANNOTATE_SIZE) +
-          theme_void())
-      }
-
       selected_feature <- selected_measure_label()
-      color_label <- if (identical(input$traj_y_mode %||% "marker", "ratio"))
+      color_label <- if (identical(input$traj_y_mode %||% "ratio", "ratio"))
         "Log cell ratio" else "Expression"
 
-      g <- ggplot(df, aes(x = umap_1, y = umap_2, color = value)) +
-        geom_point(alpha = 0.6, size = 1.0) +
+      df <- df[islet_umap_order(nrow(df)), , drop = FALSE]
+      g <- ggplot(df, aes(x = umap_1, y = umap_2, color = .colour)) +
+        geom_point(alpha = 0.9, size = 1.0) +
         scale_x_continuous(expand = expansion(mult = 0.02)) +
         scale_y_continuous(expand = expansion(mult = 0.02)) +
         coord_fixed() +
@@ -1325,40 +1128,37 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
         theme(axis.text = element_blank(), axis.ticks = element_blank(),
               panel.grid = element_blank(), axis.line = element_blank())
 
-      # Continuous colormap scaled to data min/max
-      val_range <- range(df$value, na.rm = TRUE)
-      g <- g + scale_color_viridis_c(option = "inferno", limits = val_range,
-                                      na.value = "#bbbbbb")
-
-      g
+      if (!is.null(scale$palette)) return(g + scale_color_manual(values = scale$palette))
+      g + scale_color_gradientn(colours = substr(viridisLite::inferno(11), 1, 7),
+                                limits = scale$limits, breaks = scale$ticks, labels = scale$labels)
     })
-    output$traj_umap_feature <- renderPlot({ traj_umap_feature_plot() })
+    output$traj_umap_feature <- renderPlotly({
+      scale <- feature_colours()
+      ticks <- if (length(scale$ticks)) list(tickmode = "array", tickvals = scale$ticks,
+                                             ticktext = scale$labels) else list()
+      interactive_umap(traj_umap_feature_plot(), "traj_umap_feature", ".colour", scale$palette,
+                       legend_title = if (identical(input$traj_y_mode %||% "ratio", "ratio"))
+                         "Log cell ratio" else "Expression",
+                       df = scale$data, colorbar_ticks = ticks)
+    })
     output$dl_umap_feature <- downloadHandler(
       filename = function() islet_png_filename("trajectory_umap_feature"),
       content = function(file) {
         p <- traj_umap_feature_plot(); if (is.null(p)) return()
-        ggplot2::ggsave(file, plot = p,
+        islet_ggsave(file, plot = p,
                         width = ISLET_PNG_DIMS$width, height = ISLET_PNG_DIMS$height,
                         dpi = ISLET_PNG_DIMS$dpi, units = ISLET_PNG_DIMS$units)
       }
     )
 
-    # ---------- Heatmap: Dominant Status × Feature Intensity ----------
-    # Hue per pseudotime bin = dominant donor_status, computed as the
-    # argmax of per-status NORMALIZED density (count_in_bin / total_for_status).
-    # Normalization corrects for global cohort imbalance
-    # (ND ~2300, Aab+ ~1668, T1D ~1246 islets) so dominance reflects
-    # enrichment relative to each status's pool, not raw count.
-    # Intensity per bin = bin-mean of selected feature, normalized via
-    # 5–95th percentile clip, blended in [INTENSITY_FLOOR, 1] toward the
-    # donor color so even the dimmest bin is a clear tint (never white).
-    # Rendered with ggplot + geom_tile to guarantee bars span [0, 1].
-    INTENSITY_FLOOR <- 0.50  # minimum blend factor — bars never go pale-white
+    # ---------- Heatmap: islet distribution by disease status ----------
+    # Each row is one disease status; fill strength is the share of that
+    # status's fitted islets in each pseudotime bin. Hover reports the raw
+    # count and the status contribution within that bin.
     output$traj_heatmap <- renderPlotly({
       df <- traj_data_clean()
       if (is.null(df) || nrow(df) == 0) return(NULL)
 
-      feature_name <- df$feature_name[1]
       donor_cols   <- donor_colors_reactive()
       n_bins       <- 25
       # Bin over the data's actual pseudotime domain rather than an assumed [0, 1] — on
@@ -1377,45 +1177,22 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       bin_levels <- levels(df$pt_bin)
 
       status_levels <- c("ND", "Aab+", "T1D")
-      status_totals <- sapply(status_levels, function(s) sum(df$donor_status == s))
+      status_totals <- vapply(status_levels, function(s) sum(df$donor_status == s, na.rm = TRUE), numeric(1))
 
       bin_rows <- lapply(seq_along(bin_levels), function(i) {
         bd <- df[!is.na(df$pt_bin) & df$pt_bin == bin_levels[i], , drop = FALSE]
-        if (nrow(bd) == 0) {
-          return(data.frame(idx = i, x = mids[i], n = 0L,
-                            n_ND = 0L, n_Aab = 0L, n_T1D = 0L,
-                            dens_ND = 0, dens_Aab = 0, dens_T1D = 0,
-                            dominant = NA_character_, feat_mean = NA_real_,
-                            stringsAsFactors = FALSE))
-        }
-        counts <- c(ND = sum(bd$donor_status == "ND"),
-                    `Aab+` = sum(bd$donor_status == "Aab+"),
-                    T1D = sum(bd$donor_status == "T1D"))
-        dens <- ifelse(status_totals > 0, counts / status_totals, 0)
-        names(dens) <- status_levels
-        dominant <- names(dens)[which.max(dens)]
-        data.frame(idx = i, x = mids[i], n = nrow(bd),
-                   n_ND = counts[["ND"]], n_Aab = counts[["Aab+"]], n_T1D = counts[["T1D"]],
-                   dens_ND = dens[["ND"]], dens_Aab = dens[["Aab+"]], dens_T1D = dens[["T1D"]],
-                   dominant = dominant,
-                   feat_mean = mean(bd$value, na.rm = TRUE),
+        counts <- vapply(status_levels, function(s) sum(bd$donor_status == s, na.rm = TRUE), integer(1))
+        bin_total <- sum(counts)
+        data.frame(idx = i, x = mids[i], status = status_levels,
+                   n = as.integer(counts),
+                   status_total = as.integer(status_totals[status_levels]),
+                   status_share = ifelse(status_totals[status_levels] > 0,
+                                         counts / status_totals[status_levels], 0),
+                   bin_share = if (bin_total > 0) counts / bin_total else rep(0, length(status_levels)),
                    stringsAsFactors = FALSE)
       })
       hm <- do.call(rbind, bin_rows)
       if (is.null(hm) || nrow(hm) == 0) return(NULL)
-
-      # Intensity from feature value, robust 5–95th percentile clip
-      q   <- stats::quantile(hm$feat_mean, c(0.05, 0.95), na.rm = TRUE)
-      rng <- diff(q)
-      raw_intensity <- if (is.finite(rng) && rng > 0) {
-        pmax(0, pmin(1, (hm$feat_mean - q[1]) / rng))
-      } else {
-        rep(1, nrow(hm))
-      }
-      raw_intensity[!is.finite(raw_intensity)] <- INTENSITY_FLOOR
-      # Rescale so the lowest bin is INTENSITY_FLOOR-saturated (clearly tinted),
-      # the highest bin is fully saturated.
-      hm$intensity <- INTENSITY_FLOOR + (1 - INTENSITY_FLOOR) * raw_intensity
 
       blend_to_white <- function(hex, t) {
         rgb_full <- grDevices::col2rgb(hex) / 255
@@ -1423,41 +1200,37 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
                        green = t * rgb_full[2] + (1 - t) * 1,
                        blue  = t * rgb_full[3] + (1 - t) * 1)
       }
-      hm$fill <- mapply(function(dom, ity) {
-        if (is.na(dom) || is.null(donor_cols[[dom]])) return("#BBBBBB")
-        blend_to_white(donor_cols[[dom]], ity)
-      }, hm$dominant, hm$intensity, USE.NAMES = FALSE)
-
+      max_share <- ave(hm$status_share, hm$status, FUN = max)
+      hm$intensity <- ifelse(max_share > 0, hm$status_share / max_share, 0)
+      hm$fill <- mapply(function(status, intensity) {
+        base <- donor_cols[[status]] %||% "#777777"
+        blend_to_white(base, pmax(0, pmin(1, intensity)))
+      }, hm$status, hm$intensity, USE.NAMES = FALSE)
       hm$hover <- sprintf(
-        paste0(
-          "PT: %.2f<br>Dominant: %s<br>",
-          "n: %d (ND %d, Aab+ %d, T1D %d)<br>",
-          "Normalized density: ND %.1f%%, Aab+ %.1f%%, T1D %.1f%%<br>",
-          "%s mean: %.3f"
-        ),
-        hm$x, ifelse(is.na(hm$dominant), "n/a", hm$dominant),
-        hm$n, hm$n_ND, hm$n_Aab, hm$n_T1D,
-        100 * hm$dens_ND, 100 * hm$dens_Aab, 100 * hm$dens_T1D,
-        feature_name, hm$feat_mean
+        paste0("Pseudotime bin: %.3f<br>%s: %d of %d islets (%.1f%% of status)<br>",
+               "Status contribution within bin: %.1f%%"),
+        hm$x, hm$status, hm$n, hm$status_total, 100 * hm$status_share, 100 * hm$bin_share
       )
+      hm$status <- factor(hm$status, levels = rev(status_levels))
 
-      g <- ggplot(hm, aes(x = x, y = 0.5, fill = fill, text = hover)) +
-        geom_tile(width = bin_w, height = 1, na.rm = TRUE) +
+      g <- ggplot(hm, aes(x = x, y = status, fill = fill, text = hover)) +
+        geom_tile(width = bin_w * 0.98, height = 0.76, na.rm = TRUE) +
         scale_fill_identity(guide = "none") +
         scale_x_continuous(limits = hm_lim, expand = c(0, 0)) +
-        scale_y_continuous(limits = c(0, 1), expand = c(0, 0)) +
+        scale_y_discrete(expand = expansion(add = 0.12)) +
         guides(fill = "none") +
-        theme_void() +
+        labs(x = NULL, y = NULL) + theme_void() +
         theme(legend.position = "none",
-              plot.margin = margin(5, 20, 10, 60, "pt"))
+              axis.text.y = element_text(size = 9, color = islet_ink(), margin = margin(r = 5)),
+              axis.text.x = element_blank(), axis.ticks = element_blank(),
+              plot.margin = margin(2, 20, 2, 20, "pt"))
 
       ggplotly(g, tooltip = "text") %>%
         layout(
           showlegend = FALSE,
           xaxis = list(fixedrange = TRUE, showticklabels = FALSE,
                        zeroline = FALSE, range = hm_lim),
-          yaxis = list(fixedrange = TRUE, showticklabels = FALSE,
-                       zeroline = FALSE, range = c(0, 1))
+          yaxis = list(fixedrange = TRUE, zeroline = FALSE)
         ) %>%
         config(displayModeBar = FALSE)
     })
@@ -1469,7 +1242,10 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       tr <- traj()
       if (is.null(tr) || !is.null(tr$error) || is.null(tr$var_names)) return(NULL)
       checkboxGroupInput(ns("multi_heatmap_markers"), "Select markers:",
-                         choices = tr$var_names, selected = tr$var_names, inline = TRUE)
+                         choices = tr$var_names,
+                         selected = intersect(tr$var_names,
+                           c("INS", "GCG", "SST", "CHGA", "CD45", "CD31", "panCK", "B3TUBB")),
+                         inline = TRUE)
     })
 
     # Multi-feature data reactive
@@ -1487,17 +1263,17 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       result <- data.frame(
         pt_raw = as.numeric(tr$obs$pseudotime),
         pt_rank = if (!is.null(tr$obs$pt_rank)) as.numeric(tr$obs$pt_rank) else NA_real_,
-        total_cells = as.integer(tr$obs$total_cells),
+        cells_core = as.integer(tr$obs$total_cells_core %||% tr$obs$total_cells),
         stringsAsFactors = FALSE)
       result <- cbind(result, as.data.frame(expr))
       result <- result[is.finite(result$pt_raw), , drop = FALSE]
 
       # Enforce the fitted cell-count cohort (matches traj_data_clean).
-      cr <- traj_cell_range(input$cell_range, traj_max_islet_cells())
+      cr <- applied_cell_range()
       {
-        result <- result[is.finite(result$total_cells) &
-                         result$total_cells >= cr[1] &
-                         result$total_cells <= cr[2], , drop = FALSE]
+        result <- result[is.finite(result$cells_core) &
+                         result$cells_core >= cr[1] &
+                         result$cells_core <= cr[2], , drop = FALSE]
         if (nrow(result) == 0) return(NULL)
       }
 
@@ -1507,7 +1283,7 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       # that traj_data_clean applies).
       result$pt <- result$pt_raw
       result <- apply_pt_scale(result, input$pt_scale %||% "rank")
-      result$total_cells <- NULL
+      result$cells_core <- NULL
       result$pt_raw <- NULL
       result$pt_rank <- NULL
 
@@ -1601,7 +1377,7 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
           axis.text.y = element_text(size = ISLET_FONT_SIZES$dense_min)
         )
     })
-    output$traj_multi_heatmap <- renderPlot({ traj_multi_heatmap_plot() },
+    output$traj_multi_heatmap <- renderPlot({ traj_multi_heatmap_plot() }, bg = "transparent",
       height = function() {
         n <- length(input$multi_heatmap_markers %||% character(0))
         # 44 px/row (was 36) so the dense-floor row labels have vertical room.
@@ -1613,14 +1389,14 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
         p <- traj_multi_heatmap_plot(); if (is.null(p)) return()
         n <- length(input$multi_heatmap_markers %||% character(0))
         h <- max(6, 1 + n * 0.4)
-        ggplot2::ggsave(file, plot = p,
+        islet_ggsave(file, plot = p,
                         width = ISLET_HEATMAP_PNG_DIMS$width, height = h,
                         dpi = ISLET_HEATMAP_PNG_DIMS$dpi, units = ISLET_HEATMAP_PNG_DIMS$units)
       }
     )
 
     # The heatmap's underlying matrix. `z` is the plotted (clamped) value;
-    # `bin_mean` is the raw per-bin mean it was standardised from, so the
+    # `bin_mean` is the raw per-bin mean it was standardized from, so the
     # z-scoring is reproducible from the file.
     output$dl_multi_heatmap_csv <- downloadHandler(
       filename = function() paste0("trajectory_multi_heatmap_",
@@ -1642,9 +1418,10 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
         write_islet_csv(file, out, islet_csv_header(
           "Trajectory — multi-feature expression along pseudotime",
           pr$method,
+          pr$features,
           pr$scale,
           pr$range,
-          paste("Markers:", paste(input$multi_heatmap_markers %||% "(none)", collapse = ", ")),
+          paste("Markers:", paste(mm$marker_order %||% "(none)", collapse = ", ")),
           paste("Pseudotime bins:", if (is.null(mm)) NA else mm$n_bins),
           "z_clamped = (bin_mean - mean of that marker's bin means) / sd, clamped to [-2.5, 2.5]. Z-scoring is ACROSS BINS within a marker, not across islets."
         ))
@@ -1662,19 +1439,23 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
         if (!is.null(td) && is.data.frame(td) && nrow(td) > 0) {
           want <- c("case_id", "islet_key", "combined_islet_id", "donor_status",
                     "umap_1", "umap_2", "pt", "pt_rank",
-                    "feature_name", "value", "total_cells", "islet_diam_um")
+                    "feature_name", "value", "cells_core", "total_cells", "islet_diam_um")
           keep <- intersect(want, colnames(td))
           if (length(keep) > 0) {
             out <- td[, keep, drop = FALSE]
+            out <- trajectory_join_donor_metadata(out, donor_metadata())
             # `pt` / `value` are opaque outside the app.
             names(out)[names(out) == "pt"]    <- "pseudotime"
             names(out)[names(out) == "value"] <- "feature_value"
+            names(out)[names(out) == "cells_core"] <- "total_cells_core"
           }
         }
         pr <- trajectory_provenance()
         write_islet_csv(file, out, islet_csv_header(
           "Trajectory — UMAP coordinates and per-islet trajectory values",
+          "Rows include the displayed pseudotime objects. Blank UMAP coordinates indicate no saved position.",
           pr$method,
+          pr$features,
           pr$scale,
           pr$measure,
           pr$range,
@@ -1687,20 +1468,44 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
     # =====================================================================
     # PAGA force-directed layout (Barlow et al. 2024, Fig 2B/2E)
     # =====================================================================
+    paga_age_weight <- debounce(reactive({
+      w <- input$paga_age_weight %||% 0
+      req(paga_valid_age_weight(w))
+      round(w, 2)
+    }), 250)
     paga_data <- reactive({
-      cr <- traj_cell_range(input$cell_range, traj_max_islet_cells())
+      req(isTRUE(input$paga_show_layout))
+      cr <- applied_cell_range()
       if (!paga_available()) return(NULL)
       withProgress(
         message = "Computing PAGA layout",
-        detail = sprintf("Leiden + ForceAtlas2, %g-%g cells/islet", cr[1], cr[2]),
+        detail = sprintf("Leiden + ForceAtlas2, %s", cohort_label()),
         value = 0.4,
-        paga_result(cr[1], cr[2]))
+        paga_result(cr[1], cr[2], age_weight = paga_age_weight()))
+    })
+
+    paga_annotated <- reactive({
+      d <- paga_data()
+      if (!is.null(d)) trajectory_join_donor_metadata(d, donor_metadata())
+    })
+
+    observe({
+      fields <- TRAJ_DONOR_FIELDS[TRAJ_DONOR_FIELDS %in% names(donor_metadata())]
+      choices <- list("Trajectory" = PAGA_COLOR_CHOICES)
+      if (length(fields)) choices[["Donor demographics and clinical history"]] <- fields
+      for (id in c("paga_color_by", "paga_color_right")) {
+        current <- isolate(input[[id]])
+        default <- if (id == "paga_color_by") "pseudotime" else "donor_status"
+        updateSelectInput(session, id, choices = choices,
+                          selected = if (!is.null(current) && current %in% unlist(choices)) current else default)
+      }
     })
 
     output$paga_note <- renderUI({
+      req(isTRUE(input$paga_show_layout))
       if (!paga_available()) {
         return(div(style = paste0("padding: 7px 9px; border-radius: 4px; font-size: 11px;",
-                                  " line-height: 1.45; color: #8a1c12; background: #fdecea;",
+                                  " line-height: 1.45; color: var(--islet-danger-fg); background: var(--islet-danger-bg);",
                                   " border-left: 3px solid #d9534f;"),
           tags$strong("PAGA unavailable. "),
           "reticulate's interpreter has no scanpy. Install it into the app venv ",
@@ -1708,111 +1513,142 @@ trajectory_server <- function(id, prepared, selected_islet, forced_image, active
       }
       d <- paga_data()
       if (is.null(d)) {
-        return(div(style = "font-size: 11px; color: #999; padding-top: 6px;",
-          "No layout for this cell-count range."))
+        return(div(style = "font-size: 11px; color: var(--islet-fg-subtle); padding-top: 6px;",
+          if (paga_age_weight() > 0) "Age guidance unavailable for this cohort." else "No layout for this cell-count range."))
       }
+      root <- which(d$is_dpt_root %in% TRUE)
       div(style = paste0("padding: 7px 9px; border-radius: 4px; font-size: 11px;",
-                         " line-height: 1.45; color: #31556e; background: #eaf3f8;",
+                         " line-height: 1.45; color: var(--islet-info-fg); background: var(--islet-info-bg);",
                          " border-left: 3px solid #4477AA;"),
         sprintf("%s islets, %d Leiden clusters (resolution 1), cosine 15-NN, %s layout. ",
                 format(nrow(d), big.mark = ","), attr(d, "n_clusters") %||% NA_integer_,
                 if (identical(attr(d, "layout_key"), "X_draw_graph_fa"))
                   "ForceAtlas2" else sub("^X_draw_graph_", "", attr(d, "layout_key") %||% "")),
-        "Axes are layout coordinates with no units — only relative position means ",
-        "anything. Rebuilt when the cell-count range changes.")
+        if (length(root) == 1L)
+          sprintf("DPT root %s (%s). ", d$islet_id[root], d$donor_status[root]),
+        if (isTRUE(attr(d, "layout_age_weight") > 0))
+          sprintf("Age guidance %.2f. The Pseudotime color shows the guided score.", attr(d, "layout_age_weight"))
+        else "Age guidance 0. The Pseudotime color shows baseline DPT.",
+        if (isTRUE(attr(d, "layout_age_weight") > 0) && isTRUE(attr(d, "age_direction_fallback")))
+          " Donor centers give no age direction; shifts use layout dimension 1.",
+        if (isTRUE(attr(d, "layout_age_weight") > 0) && isTRUE(attr(d, "n_missing_age_donors") > 0))
+          sprintf(" %d donors lack a recorded age and retain their original positions.", attr(d, "n_missing_age_donors")))
     })
 
-    output$paga_layout <- renderPlotly({
-      d <- paga_data()
+    paga_figure <- function(colour_by, output_id) {
+      d <- paga_annotated()
       if (is.null(d) || !nrow(d)) {
         return(plotly_islet_empty(
           if (paga_available()) "No PAGA layout for this cell-count range"
           else "PAGA unavailable — scanpy not installed for reticulate"))
       }
-      by <- input$paga_color_by %||% "pseudotime"
-      psz <- input$paga_point_size %||% 1.6
-
-      # "Selected feature" joins the Y-axis marker from the main scatter, so the
-      # layout can be read the way Barlow's Fig 2E is.
-      feat_label <- NULL
-      if (identical(by, "feature")) {
-        td <- tryCatch(traj_data_clean(), error = function(e) NULL)
-        if (!is.null(td) && "combined_islet_id" %in% names(td)) {
-          d$feature <- td$value[match(d$islet_id, td$combined_islet_id)]
-          feat_label <- td$feature_name[1]
+      feature_data <- if (identical(colour_by, "feature"))
+        tryCatch(traj_data_clean(), error = function(e) NULL) else NULL
+      display <- paga_display_data(d, colour_by, feature_data, TRAJ_DONOR_FIELDS)
+      d <- display$data
+      if (identical(display$colour_by, "feature") && !any(is.finite(d$.colour)))
+        return(plotly_islet_empty("No values for the selected feature in the PAGA cohort"))
+      numeric_colour <- is.numeric(d$.colour)
+      pal <- if (numeric_colour) NULL else if (identical(display$colour_by, "donor_status"))
+        donor_colors_reactive() else {
+          groups <- sort(unique(d$.colour))
+          stats::setNames(scales::hue_pal()(length(groups)), groups)
         }
-        if (is.null(d$feature) || all(is.na(d$feature))) {
-          by <- "pseudotime"   # nothing to join; fail visible-but-usable
-        }
+      # The shared UMAP renderer gives both panels the same interleaved draw
+      # order and stable point keys. Only the color vector differs.
+      missing_colour <- if (numeric_colour && display$colour_by %in% TRAJ_DONOR_FIELDS)
+        !is.finite(d$.colour) else rep(FALSE, nrow(d))
+      point_size <- plotly_point_px(input$paga_point_size %||% 1.6)
+      p <- islet_umap_plotly(d[!missing_colour, , drop = FALSE], "fa_1", "fa_2", ".colour",
+                            pal, ".hover", key = ".key", source = ns(output_id),
+                            colorbar_title = display$title, size = point_size)
+      if (any(missing_colour)) {
+        # Keep every fitted islet selectable while reserving the gradient for measured values.
+        m <- d[missing_colour, , drop = FALSE]
+        p$x$data <- c(list(list(type = "scatter", mode = "markers", x = signif(m$fa_1, 5),
+                               y = signif(m$fa_2, 5), key = m$.key, text = m$.hover, hoverinfo = "text",
+                               showlegend = FALSE, marker = list(color = "#9d9d9d", size = point_size))),
+                      p$x$data)
       }
-
-      d$hover <- paste0("Islet: ", d$islet_id,
-                        "<br>Donor: ", d$case_id, " (", d$donor_status, ")",
-                        "<br>Pseudotime: ", round(d$pseudotime, 4),
-                        "<br>Leiden: ", d$leiden,
-                        if (!is.null(d$feature)) paste0("<br>", feat_label, ": ",
-                                                        round(d$feature, 4)) else "")
-
-      g <- ggplot(d, aes(x = fa_1, y = fa_2, text = hover))
-      if (by %in% c("pseudotime", "feature")) {
-        g <- g + geom_point(aes(colour = .data[[by]]), size = psz, alpha = 0.85, stroke = 0) +
-          scale_colour_viridis_c(option = "inferno",
-                                 name = if (identical(by, "pseudotime")) "Pseudotime"
-                                        else feat_label %||% "Feature")
-      } else if (identical(by, "donor_status")) {
-        cols <- donor_colors_reactive()
-        d$donor_status <- factor(d$donor_status, levels = names(cols))
-        g <- ggplot(d, aes(x = fa_1, y = fa_2, text = hover)) +
-          geom_point(aes(colour = donor_status), size = psz, alpha = 0.85, stroke = 0) +
-          scale_colour_manual(values = cols, name = "Donor status", drop = FALSE)
-      } else {
-        g <- g + geom_point(aes(colour = .data[[by]]), size = psz, alpha = 0.85, stroke = 0) +
-          scale_colour_discrete(name = if (identical(by, "leiden")) "Leiden" else "Donor")
+      if (numeric_colour) {
+        p <- plotly::plotly_build(p)
+        p$x$data <- lapply(p$x$data, function(tr) {
+          if (!is.null(tr$marker$colorbar))
+            tr$marker$colorbar <- utils::modifyList(tr$marker$colorbar, list(
+              orientation = "h", x = 0.5, xanchor = "center", y = -0.3, yanchor = "bottom",
+              len = 0.8, thickness = 14, title = list(side = "top"),
+              tickfont = list(size = ISLET_FONT_SIZES$dense_min)))
+          tr
+        })
       }
-      g <- g +
-        labs(x = "Layout dim 1", y = "Layout dim 2",
-             title = {cr <- traj_cell_range(input$cell_range, traj_max_islet_cells())
-                      sprintf("PAGA force-directed layout — %s islets (%g–%g cells)",
-                              format(nrow(d), big.mark = ","), cr[1], cr[2])}) +
-        theme_islet() +
-        # Layout coordinates are unitless and isotropic: 1 unit across must equal
-        # 1 unit up, or the graph structure is visually sheared.
-        coord_fixed() +
-        theme(axis.text = element_blank(), axis.ticks = element_blank(),
-              panel.grid.minor = element_blank())
-
       fonts <- plotly_islet_fonts()
-      ggplotly(g, tooltip = "text") %>%
-        layout(font = fonts$global,
-               title = list(font = fonts$title),
-               xaxis = list(title = list(font = fonts$axis_title), tickfont = fonts$axis_tick),
-               yaxis = list(title = list(font = fonts$axis_title), tickfont = fonts$axis_tick),
-               legend = list(font = fonts$legend_text,
-                             title = list(font = fonts$legend_title)),
-               margin = list(t = 70)) %>%
-        plotly_islet_config("trajectory_paga_layout")
+      limits <- attr(d, "paga_axis_limits")
+      root <- which(d$is_dpt_root %in% TRUE)
+      root_label <- if (length(root) == 1L) list(list(
+        text = "DPT root", x = signif(d$fa_1[root], 5), y = signif(d$fa_2[root], 5),
+        xref = "x", yref = "y", showarrow = TRUE, arrowhead = 2, arrowcolor = "#757575",
+        ax = if (d$fa_1[root] < median(d$fa_1)) 37 else -37,
+        ay = if (d$fa_2[root] < median(d$fa_2)) -24 else 24,
+        font = list(size = 13, color = "#212121"), bgcolor = "#ffffff",
+        bordercolor = "#757575", borderpad = 2, captureevents = FALSE))
+      p <- p %>% layout(
+        uirevision = paste0("paga-cohort-", cohort_label()),
+        font = fonts$global,
+        title = list(text = display$title, font = fonts$title),
+        margin = list(l = 30, r = 10, t = 45, b = 110, autoexpand = FALSE),
+        xaxis = list(range = limits$fa_1, title = list(text = "Layout Dimension 1", font = fonts$axis_title), domain = c(0, 1),
+                     zeroline = FALSE, showgrid = FALSE, showticklabels = FALSE, ticks = "",
+                     showline = FALSE, constrain = "domain"),
+        yaxis = list(range = limits$fa_2, title = list(text = "Layout Dimension 2", font = fonts$axis_title),
+                     zeroline = FALSE, showgrid = FALSE, showticklabels = FALSE, ticks = "",
+                     showline = FALSE, scaleanchor = "x", scaleratio = 1, constrain = "domain"),
+        legend = list(title = list(text = display$title, font = fonts$legend_title, side = "top"),
+                      orientation = "h", font = fonts$legend_text,
+                      x = 0.5, xanchor = "center", y = -0.3, yanchor = "bottom",
+                      itemsizing = "constant", tracegroupgap = 2)
+      ) %>% plotly_islet_config(paste0("trajectory_", output_id))
+      # Keep the annotation's dark ink on its opaque white label in either plot theme.
+      p <- plotly::layout(p, annotations = root_label)
+      p <- trajectory_link_plot(p, ns)
+      paired_plotly_guides(p, c(ns("paga_layout"), ns("paga_layout_right")))
+    }
+    output$paga_layout <- renderPlotly({
+      paga_figure(input$paga_color_by %||% "pseudotime", "paga_layout")
+    })
+    output$paga_layout_right <- renderPlotly({
+      paga_figure(input$paga_color_right %||% "donor_status", "paga_layout_right")
     })
 
     output$dl_paga_csv <- downloadHandler(
       filename = function() sprintf(
-        "paga_layout_%g-%g_%s.csv",
-        traj_cell_range(input$cell_range, traj_max_islet_cells())[1],
-        traj_cell_range(input$cell_range, traj_max_islet_cells())[2],
+        "paga_layout_%s_%s.csv",
+        sprintf("min%dcells", TRAJ_MIN_CELLS),
         format(Sys.time(), "%Y%m%d_%H%M%S")),
       content = function(file) {
-        d <- paga_data()
-        out <- if (is.null(d)) data.frame() else
-          d[, c("islet_id", "case_id", "donor_status", "leiden",
-                "fa_1", "fa_2", "pseudotime")]
+        d <- paga_annotated()
+        columns <- c("islet_id", "case_id", "donor_status", "total_cells_core", "is_dpt_root", "leiden", "fa_1", "fa_2",
+                     "base_fa_1", "base_fa_2", "pseudotime",
+                     "age_guided_pseudotime", "layout_age_weight", "age_guidance_method",
+                     unname(TRAJ_DONOR_FIELDS), "C_peptide_censored")
+        out <- if (is.null(d)) data.frame() else d[, intersect(columns, names(d)), drop = FALSE]
         write_islet_csv(file, out, islet_csv_header(
-          "Trajectory — PAGA force-directed layout (Barlow et al. 2024)",
-          "Features: core + 20um peri cell-type counts / endocrine cells, log1p",
+          "Trajectory — PAGA force-directed layout",
+          trajectory_inputs_text(attr(d, "features")),
+          sprintf("Age guidance weight: %.2f | method: %s", attr(d, "layout_age_weight") %||% 0,
+                  attr(d, "age_guidance_method") %||% "none"),
+          sprintf("Donors with age: %s | missing age: %s | age range (years): %s to %s | FA1 direction fallback: %s",
+                  attr(d, "n_age_donors") %||% NA, attr(d, "n_missing_age_donors") %||% NA,
+                  attr(d, "age_min_years") %||% NA, attr(d, "age_max_years") %||% NA,
+                  attr(d, "age_direction_fallback") %||% NA),
+          paste("pseudotime is baseline DPT on the fitted inputs listed above.",
+                "The age_guided_pseudotime column shifts each donor’s scores and may extend outside 0–1."),
           sprintf("Neighbors: cosine, %d NN | Leiden resolution %g | layout %s",
                   15L, 1.0, attr(d, "layout_key") %||% "(n/a)"),
-          "Root: ND islet nearest the ND centroid in diffusion space",
-          {cr <- traj_cell_range(input$cell_range, traj_max_islet_cells())
-           sprintf("Cells per islet range: %g-%g (rebuilds the embedding, not a display filter)",
-                   cr[1], cr[2])},
+          paste("DPT root:", attr(d, "root_islet_id"), "|", attr(d, "root_method")),
+          sprintf("Fitted cohort: %s, any object class", cohort_label()),
+          paste("Color by — left:", input$paga_color_by %||% "pseudotime",
+                "| right:", input$paga_color_right %||% "donor_status"),
+          "Both panels share these fitted coordinates; coloring does not refit or subset the cohort",
           "fa_1 / fa_2 are unitless layout coordinates; only relative position is meaningful",
           paste("Rows:", nrow(out), "islets")
         ))

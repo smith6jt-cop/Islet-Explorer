@@ -9,8 +9,13 @@ PHENOTYPE_COLORS <- c(
   "Beta cell"     = "#E63946",  # red
   "Alpha cell"    = "#F4A261",  # orange
   "Delta cell"    = "#E9C46A",  # gold
+  "CHGA+ hormone-negative" = "#6D597A",  # muted plum
   "Endocrine"     = "#D4A373",  # tan
   "Acinar"        = "#A8DADC",  # light teal
+  "Exocrine"     = "#A8DADC",  # Senior's residual class: the Acinar color
+  "Endothelium Blood Vessel" = "#CC5E27",
+  "Endothelium Lymphatic" = "#1D8259",
+  "Stromal"       = "#977D20",
   "Ductal"        = "#457B9D",  # steel blue
   "ECAD+"         = "#6A994E",  # olive green
   "Structural"    = "#9B9B9B",  # gray
@@ -34,8 +39,13 @@ PHENOTYPE_COLORS_HIGH_CONTRAST <- c(
   "Beta cell"     = "#D32F2F",  # deep red
   "Alpha cell"    = "#FF8F00",  # amber
   "Delta cell"    = "#FDD835",  # bright yellow
+  "CHGA+ hormone-negative" = "#8D6E63",  # brown (was deep purple, a shade from CD8a Tcell and Macrophage; 2026-10-21)
   "Endocrine"     = "#8D6E63",  # brown
   "Acinar"        = "#00ACC1",  # cyan
+  "Exocrine"     = "#00ACC1",  # Senior's residual class: the Acinar color
+  "Endothelium Blood Vessel" = "#F46D43",
+  "Endothelium Lymphatic" = "#1B9E77",
+  "Stromal"       = "#A6A000",
   "Ductal"        = "#43A047",  # green
   "ECAD+"         = "#7CB342",  # lime green
   "Structural"    = "#9E9E9E",  # gray
@@ -59,8 +69,13 @@ PHENOTYPE_COLORS_COLORBLIND <- c(
   "Beta cell"     = "#CC6677",  # rose
   "Alpha cell"    = "#DDCC77",  # sand
   "Delta cell"    = "#999933",  # olive
+  "CHGA+ hormone-negative" = "#661100",  # dark red
   "Endocrine"     = "#AA4499",  # purple
   "Acinar"        = "#44AA99",  # teal
+  "Exocrine"     = "#44AA99",  # Senior's residual class: the Acinar color
+  "Endothelium Blood Vessel" = "#CC7733",
+  "Endothelium Lymphatic" = "#228855",
+  "Stromal"       = "#BB9955",
   "Ductal"        = "#332288",  # indigo
   "ECAD+"         = "#117733",  # green
   "Structural"    = "#888888",  # gray
@@ -84,8 +99,13 @@ PHENOTYPE_COLORS_MAX_DISTINCT <- c(
   "Beta cell"     = "#BE0032",  # vivid red
   "Alpha cell"    = "#F3C300",  # vivid yellow
   "Delta cell"    = "#875692",  # strong purple
+  "CHGA+ hormone-negative" = "#882D17",  # reddish brown
   "Endocrine"     = "#F38400",  # vivid orange
   "Acinar"        = "#A1CAF1",  # very light blue
+  "Exocrine"     = "#A1CAF1",  # Senior's residual class: the Acinar color
+  "Endothelium Blood Vessel" = "#D15C45",
+  "Endothelium Lymphatic" = "#00A78E",
+  "Stromal"       = "#8F863D",
   "Ductal"        = "#008856",  # vivid green
   "ECAD+"         = "#C2B280",  # dark yellowish brown
   "Structural"    = "#848482",  # medium gray
@@ -104,6 +124,58 @@ PHENOTYPE_COLORS_MAX_DISTINCT <- c(
   "Unknown"       = "#C0C0C0"   # silver gray
 )
 
+# ── Macrophage marker-profile labels (owner, 2026-10-27; MACROPHAGE_LABELS in 00_globals.R) ──
+# Use two shades of each palette's macrophage color for Gal3-positive and Gal3-negative cells.
+with_macrophage_family <- function(pal, shades = NULL) {
+  i <- match("Macrophage", names(pal))
+  if (is.null(shades)) {
+    base <- grDevices::col2rgb(pal[[i]])[, 1L] / 255
+    dark <- base * 0.65
+    light <- base + (1 - base) * 0.50
+    shades <- grDevices::rgb(c(dark[1], light[1]), c(dark[2], light[2]), c(dark[3], light[3]))
+  }
+  c(pal[seq_len(i)], stats::setNames(shades, MACROPHAGE_LABELS), pal[-seq_len(i)])
+}
+# Top-marker labels (root v15; TOP_MARKER_LABELS in 00_globals.R): a muted family -- low chroma, hues around the
+# wheel, two alternating lightnesses -- so they read apart from each other but not as the saturated endocrine,
+# immune or macrophage colors. On a root that assigns them, "SMA+" takes its family color (the frozen root's "SMA+",
+# smooth muscle, keeps its own).
+top_marker_family <- function() {
+  n <- length(TOP_MARKER_LABELS)
+  stats::setNames(grDevices::hcl(h = seq(15, 345, length.out = n), c = 26, l = rep(c(50, 68), length.out = n)),
+                  TOP_MARKER_LABELS)
+}
+with_top_marker_family <- function(pal) {
+  family <- top_marker_family()
+  assigned <- isTRUE(tryCatch(root_has_top_marker_labels(), error = function(e) FALSE))
+  rule <- isTRUE(tryCatch(root_cd45_is_rule_label(), error = function(e) FALSE))
+  # "CD45+": from v16 the CD45 rule's class, in the palette's Immune color (that root has no "Immune"); on v15 the
+  # leftover CD45 cell, in the family color of "CD45+ (top marker)".
+  family[[CD45_RULE_LABEL]] <- if (rule) pal[["Immune"]] else family[[CD45_TOP_MARKER_LABEL]]
+  add <- if (assigned) family else family[setdiff(names(family), names(pal))]
+  pal[names(add)] <- add
+  pal
+}
+PHENOTYPE_COLORS <- with_macrophage_family(PHENOTYPE_COLORS, c("#0085FF", "#76A7D1"))
+PHENOTYPE_COLORS_HIGH_CONTRAST <- with_macrophage_family(PHENOTYPE_COLORS_HIGH_CONTRAST)
+PHENOTYPE_COLORS_COLORBLIND <- with_macrophage_family(PHENOTYPE_COLORS_COLORBLIND)
+PHENOTYPE_COLORS_MAX_DISTINCT <- with_macrophage_family(PHENOTYPE_COLORS_MAX_DISTINCT)
+PHENOTYPE_COLORS <- with_top_marker_family(PHENOTYPE_COLORS)
+PHENOTYPE_COLORS_HIGH_CONTRAST <- with_top_marker_family(PHENOTYPE_COLORS_HIGH_CONTRAST)
+PHENOTYPE_COLORS_COLORBLIND <- with_top_marker_family(PHENOTYPE_COLORS_COLORBLIND)
+PHENOTYPE_COLORS_MAX_DISTINCT <- with_top_marker_family(PHENOTYPE_COLORS_MAX_DISTINCT)
+
+# The unresolved family uses consistent, distinct muted colors in every palette.
+with_unclassified_family <- function(pal) {
+  pal[unname(UNCLASSIFIED_KEYS)] <- c("#9B9B9B", "#BC9BCB", "#8AA9BB", "#CC9A74")
+  pal[[UNCLASSIFIED_PARENT]] <- "#9B9B9B"
+  pal
+}
+PHENOTYPE_COLORS <- with_unclassified_family(PHENOTYPE_COLORS)
+PHENOTYPE_COLORS_HIGH_CONTRAST <- with_unclassified_family(PHENOTYPE_COLORS_HIGH_CONTRAST)
+PHENOTYPE_COLORS_COLORBLIND <- with_unclassified_family(PHENOTYPE_COLORS_COLORBLIND)
+PHENOTYPE_COLORS_MAX_DISTINCT <- with_unclassified_family(PHENOTYPE_COLORS_MAX_DISTINCT)
+
 # ── Palette registry and accessor ────────────────────────────────────────
 PHENOTYPE_PALETTES <- list(
   "Original"             = PHENOTYPE_COLORS,
@@ -114,6 +186,34 @@ PHENOTYPE_PALETTES <- list(
 
 get_phenotype_palette <- function(name = "Original") {
   PHENOTYPE_PALETTES[[name]] %||% PHENOTYPE_COLORS
+}
+
+# Resolve colors for every visible class. Older roots and newly introduced
+# labels can lack an explicit palette entry; assigning the same neutral gray to
+# each missing name made every class in the "Other" group indistinguishable.
+phenotype_palette_for <- function(labels, palette = PHENOTYPE_COLORS) {
+  labels <- unique(as.character(labels[!is.na(labels) & nzchar(labels)]))
+  if (!length(labels)) return(stats::setNames(character(), character()))
+  colors <- unname(palette[labels])
+  names(colors) <- labels
+  used <- tolower(colors[!is.na(colors)])
+  missing <- labels[is.na(colors)]
+  duplicates <- labels[!is.na(colors) & (duplicated(tolower(colors)) |
+    duplicated(tolower(colors), fromLast = TRUE))]
+  needs_color <- unique(c(missing, setdiff(duplicates, labels[!is.na(colors)][1L])))
+  if (length(needs_color)) {
+    # Spread successive fallback hues around the color wheel instead of giving
+    # adjacent missing labels nearly identical shades.
+    hues <- (7 + (seq_len(360) - 1L) * 137.50776405) %% 360
+    candidates <- unique(c(grDevices::hcl(h = hues, c = 72, l = 52),
+                           grDevices::hcl(h = hues, c = 58, l = 67)))
+    candidates <- candidates[!tolower(candidates) %in% used]
+    for (i in seq_along(needs_color)) {
+      key <- needs_color[[i]]
+      colors[[key]] <- candidates[[i]]
+    }
+  }
+  colors[labels]
 }
 
 # ── Cell CSV cache (env-based, same pattern as geojson_cache) ──────────
@@ -132,6 +232,12 @@ drilldown_available <- function() {
 #' @param islet_key Islet key (e.g., "Islet_284")
 #' @return data.frame with columns: X_centroid, Y_centroid, phenotype, cell_region, + markers
 load_islet_cells <- function(imageid, islet_key) {
+  imageid <- as.character(imageid)
+  islet_key <- as.character(islet_key)
+  if (!islet_safe_path_segment(imageid) || !islet_safe_path_segment(islet_key)) {
+    islet_log_validation_failure("islet_key_invalid")
+    return(NULL)
+  }
   combined_id <- paste0(imageid, "_", islet_key)
   cache_key <- combined_id
 
@@ -149,13 +255,12 @@ load_islet_cells <- function(imageid, islet_key) {
     if (nrow(df) == 0) return(NULL)
     df
   }, error = function(e) {
-    message("[DRILLDOWN] Error loading cells for ", combined_id, ": ", e$message)
+    islet_log_event("drilldown_cells_load_failed")
     NULL
   })
 
   if (!is.null(cells)) {
     assign(cache_key, cells, envir = drilldown_cache)
-    message("[DRILLDOWN] Cached cells for ", combined_id, " (", nrow(cells), " cells)")
   }
 
   cells
@@ -181,6 +286,14 @@ render_islet_drilldown_plot <- function(info, cells, color_by = "phenotype", sho
   if (!show_peri && "cell_region" %in% colnames(cells)) {
     cells <- cells[cells$cell_region == "core", , drop = FALSE]
   }
+  # Apply the presentation policy to points, not just the palette. Keep the
+  # loaded scientific table intact for original-denominator counts elsewhere.
+  if ("phenotype" %in% names(cells)) {
+    cells$phenotype <- unclassified_collapse(macrophage_profile(cells$phenotype))
+    visible <- if (color_by == "phenotype") phenotype_is_kept(cells$phenotype) else
+      !phenotype_is_conflict(cells$phenotype)
+    cells <- cells[visible, , drop = FALSE]
+  }
   if (nrow(cells) == 0) return(base_plot)
 
   # Convert cell centroids from µm to pixels (matching GeoJSON coordinate space)
@@ -188,11 +301,9 @@ render_islet_drilldown_plot <- function(info, cells, color_by = "phenotype", sho
   cells$y_px <- cells$Y_centroid / PIXEL_SIZE_UM
 
   if (color_by == "phenotype" && "phenotype" %in% colnames(cells)) {
-    # Categorical coloring by phenotype (using fill to avoid colour conflict with structures)
+    # Categorical coloring by phenotype (using fill to avoid color conflict with structures)
     pheno_present <- phenotype_keep(sort(unique(cells$phenotype)))
-    pal <- palette[pheno_present]
-    # Fill missing phenotypes with gray
-    pal[is.na(pal)] <- "#CCCCCC"
+    pal <- phenotype_palette_for(pheno_present, palette)
 
     p <- base_plot +
       ggplot2::geom_point(
@@ -201,7 +312,7 @@ render_islet_drilldown_plot <- function(info, cells, color_by = "phenotype", sho
         shape = 21, colour = "grey30", stroke = 0.3, size = 3.0, alpha = 0.9,
         inherit.aes = FALSE
       ) +
-      ggplot2::scale_fill_manual(values = pal, name = "Phenotype") +
+      ggplot2::scale_fill_manual(values = pal, name = "Phenotype", labels = phenotype_text) +
       ggplot2::labs(title = paste(info$islet_key, "- Single Cells"))
   } else if (color_by %in% colnames(cells)) {
     # Continuous coloring by marker expression (using fill)
@@ -255,6 +366,11 @@ render_drilldown_summary <- function(cells, palette = PHENOTYPE_COLORS) {
     return(NULL)
   }
 
+  cells$phenotype <- unclassified_collapse(macrophage_profile(cells$phenotype))
+  # Display leaves are mutually exclusive; raw records in the loader stay intact.
+  cells <- cells[phenotype_is_kept(cells$phenotype), , drop = FALSE]
+  if (nrow(cells) == 0) return(NULL)
+
   # Count phenotypes, split by region
   if ("cell_region" %in% colnames(cells)) {
     counts <- as.data.frame(table(cells$phenotype, cells$cell_region),
@@ -274,14 +390,14 @@ render_drilldown_summary <- function(cells, palette = PHENOTYPE_COLORS) {
 
   # Colors
   pheno_present <- levels(counts$phenotype)
-  pal <- palette[pheno_present]
-  pal[is.na(pal)] <- "#CCCCCC"
+  pal <- phenotype_palette_for(pheno_present, palette)
 
   if ("cell_region" %in% colnames(cells) && length(unique(counts$region)) > 1) {
     ggplot2::ggplot(counts, ggplot2::aes(x = phenotype, y = count, fill = phenotype, colour = region)) +
       ggplot2::geom_col(position = "stack", linewidth = 0.5) +
       ggplot2::scale_fill_manual(values = pal, guide = "none") +
       ggplot2::scale_colour_manual(values = c("core" = "grey20", "peri" = "white"), name = "Region") +
+      ggplot2::scale_x_discrete(labels = phenotype_text) +
       ggplot2::coord_flip() +
       ggplot2::labs(x = NULL, y = "Cell count") +
       theme_islet() +
@@ -290,6 +406,7 @@ render_drilldown_summary <- function(cells, palette = PHENOTYPE_COLORS) {
     ggplot2::ggplot(counts, ggplot2::aes(x = phenotype, y = count, fill = phenotype)) +
       ggplot2::geom_col() +
       ggplot2::scale_fill_manual(values = pal, guide = "none") +
+      ggplot2::scale_x_discrete(labels = phenotype_text) +
       ggplot2::coord_flip() +
       ggplot2::labs(x = NULL, y = "Cell count") +
       theme_islet()

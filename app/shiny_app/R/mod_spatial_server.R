@@ -7,19 +7,141 @@
 #   PHENOTYPE_COLORS — from drilldown_helpers.R
 #   donor_tissue_available(), get_available_donors(), load_donor_tissue() — from spatial_helpers.R
 
+# Colourings offered for each Spatial UMAP (owner, 2026-10-21: "multiple choices for coloring the umaps including
+# donor demographics and disease state"). Values name the source: "leiden" (the resolution in the Data controls),
+# "donor" and "donor_status", or a column of prepared()$comp; spatial_umap_color_choices() drops the columns a
+# root lacks.
+SPATIAL_UMAP_COLOR_CHOICES <- list(
+  "Clusters" = c("Leiden cluster" = "leiden"),
+  "Disease state" = c("Donor status" = "donor_status", "Autoantibodies (number positive)" = "n_aab"),
+  "Donor" = c("Donor" = "donor", "Age (years)" = "age", "Age group" = "age_group", "Sex" = "gender",
+              "Race/ethnicity" = "race_ethnicity", "Height (cm)" = "height_cm", "Weight (kg)" = "weight_kg",
+              "BMI" = "BMI", "BMI percentile" = "BMI_percentile"),
+  "Clinical" = c("HbA1c (%)" = "HbA1c_percent", "C-peptide (ng/mL)" = "C_peptide_ng_mL",
+                 "T1D duration (years)" = "t1d_duration_years", "Admission glucose (mg/dL)" = "admission_glucose_mg_dL",
+                 "Peak glucose (mg/dL)" = "peak_glucose_mg_dL"),
+  "Object" = c("Band immune proportion" = "immune_frac_peri", "Core immune proportion" = "immune_frac_core",
+               "Diameter (\u00b5m)" = "islet_diam_um", "Core cells" = "total_cells_core")
+)
+
+#' SPATIAL_UMAP_COLOR_CHOICES without the column-backed choices `comp_cols` lacks.
+spatial_umap_colour_choices <- function(comp_cols) {
+  available <- function(v) v %in% c("leiden", "donor") | (v == "donor_status" & "Donor Status" %in% comp_cols) |
+    v %in% comp_cols
+  groups <- lapply(SPATIAL_UMAP_COLOR_CHOICES, function(g) g[available(unname(g))])
+  groups[lengths(groups) > 0]
+}
+
+# Object names repeat across donors. The filtered composition table carries the
+# selected classes even for objects with no UMAP coordinates or Leiden label.
+spatial_donor_object_keys <- function(comp, donor) {
+  keep <- islet_canonical_donor_id(comp$`Case ID`) %in% islet_canonical_donor_id(donor)
+  keys <- as.character(comp$islet_key[keep])
+  unique(sub("^Islet_Islet_", "Islet_", keys[!is.na(keys) & nzchar(keys)]))
+}
+
+spatial_tissue_cells_for_objects <- function(cells, keys) {
+  cell_keys <- sub("^Islet_Islet_", "Islet_", as.character(cells$islet_name))
+  keep <- cells$cell_region %in% "tissue" |
+    (cells$cell_region %in% c("core", "peri") & cell_keys %in% keys)
+  cells[keep, , drop = FALSE]
+}
+
+# Responsive raster geometry: preserve the map's spatial aspect while using
+# the card's full interior width. Legend columns consume the available width,
+# and the output grows only by the map and wrapped legend heights it needs.
+spatial_tissue_width <- function(width) {
+  if (length(width) != 1L || !is.finite(width) || width <= 0) return(800)
+  as.numeric(width)
+}
+
+spatial_tissue_legend_columns <- function(width) {
+  max(1L, min(4L, as.integer(floor((spatial_tissue_width(width) - 80) / 220))))
+}
+
+# Wrap display text only; scale breaks, cell labels and colors keep their source names.
+spatial_tissue_legend_labels <- function(labels, width = 800) {
+  columns <- spatial_tissue_legend_columns(width)
+  label_width <- max(80, (spatial_tissue_width(width) - 40) / columns - 52)
+  measure <- function(text) {
+    grob <- grid::textGrob(text, gp = grid::gpar(fontsize = ISLET_FONT_SIZES$legend_text))
+    grid::convertWidth(grid::grobWidth(grob), "in", valueOnly = TRUE) * 72
+  }
+  vapply(phenotype_text(labels), function(label) {
+    lines <- character(0)
+    current <- ""
+    for (word in strsplit(label, "[[:space:]]+")[[1]]) {
+      candidate <- if (nzchar(current)) paste(current, word) else word
+      if (nzchar(current) && measure(candidate) > label_width) {
+        lines <- c(lines, current)
+        current <- word
+      } else current <- candidate
+    }
+    paste(c(lines, current), collapse = "\n")
+  }, character(1), USE.NAMES = FALSE)
+}
+
+spatial_tissue_map_aspect <- function(plot, built = ggplot2::ggplot_build(plot)) {
+  # coord_fixed() calculates from the displayed panel ranges, including zoom
+  # limits. Free-aspect coordinates and empty plots use a stable fallback.
+  aspect <- built$layout$coord$aspect(built$layout$panel_params[[1]])
+  if (length(aspect) != 1L || !is.finite(aspect) || aspect <= 0) return(0.75)
+  as.numeric(aspect)
+}
+
+spatial_tissue_plot_height <- function(plot, width = 800) {
+  width <- spatial_tissue_width(width)
+  # Measure the real title, axes and wrapped legend with the same raster device
+  # used by Shiny. Text estimates left a dense legend squeezing the map even
+  # when the output itself occupied the entire card width.
+  ragg::agg_capture(width = width, height = 800, units = "px", res = 72)
+  on.exit(grDevices::dev.off(), add = TRUE)
+  built <- ggplot2::ggplot_build(plot)
+  grob <- ggplot2::ggplot_gtable(built)
+  fixed_width <- sum(grid::convertWidth(grob$widths, "in", valueOnly = TRUE)) * 72
+  fixed_height <- sum(grid::convertHeight(grob$heights, "in", valueOnly = TRUE)) * 72
+  map_height <- max(1, width - fixed_width) * spatial_tissue_map_aspect(plot, built)
+  as.integer(ceiling(fixed_height + map_height + 2))
+}
+
 spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
                            donor_colors_reactive = reactive(DONOR_COLORS_BRIGHT),
-                           remove_outliers = reactive(FALSE),
-                           outlier_threshold = reactive(3.0)) {
+                           selected_islet = reactiveVal(NULL), active_tab = reactive("Spatial"),
+                           macrophage_markers = reactiveVal(character(0)),
+                           phenotype_palette_name = reactive("High Contrast"), prepared_all = prepared) {
 
   moduleServer(id, function(input, output, session) {
+    # The macrophage markers (owner, 2026-10-27) sit under the Macrophage heading of each grouped phenotype list
+    # (Data controls, composition & enrichment, distance profile); they set the app-wide setting.
+    bind_macrophage_marker_inputs(input, session, c("mac_markers_filter", "mac_markers_enrich", "mac_markers_dist"),
+                                  macrophage_markers)
+    output$embedding_method <- renderText({
+      # Since 2026-10-19 (owner) a uniform root serves the endocrine composition of the objects with ten or
+      # more core cells (scripts/uniform/composition_embedding.py); older roots serve the protein embedding.
+      comp_method <- prepared()$composition_embedding
+      if (!is.null(comp_method)) {
+        return(sprintf(paste0(
+          "Built from each object's endocrine composition: the Endocrine Beta, Alpha, Delta and CHGA⁺ hormone-negative",
+          " proportions of its core endocrine cells, for the %s objects with %s or more core cells. UMAP and Leiden",
+          " use one neighbor graph. No donor correction: the proportions are counted within each object, so staining",
+          " differences between donors do not enter them. Smaller objects have too few cells to place, so they",
+          " have no UMAP point or cluster and are drawn gray, as tissue, when the tissue scatter is colored by",
+          " cluster."),
+          format(as.integer(comp_method$objects), big.mark = ","), as.integer(comp_method$min_core_cells)))
+      }
+      method <- prepared()$protein_embedding
+      if (is.null(method)) return("")
+      correction <- if (identical(as.character(method$donor_correction), "harmony")) {
+        " Donor-adjusted with Harmony; donor and biological effects may overlap."
+      } else {
+        " No donor correction; clusters may reflect donor differences."
+      }
+      paste0("Built from each object's mean marker values: protein PCA, with UMAP and Leiden on the same marker",
+             " graph.", correction)
+    })
+    # Rendered inside the closed Islet-Level UMAPs help popover, so keep it current while hidden.
+    outputOptions(output, "embedding_method", suspendWhenHidden = FALSE)
     ns <- session$ns
-
-    # ---- Outlier-table reactiveVals (parity with Plot/Trajectory) ----
-    # Populated inside the Card A and Card C renderPlotly bodies, consumed by
-    # the namespaced "Show excluded-outlier table" toggles below each card.
-    infiltration_outliers <- reactiveVal(NULL)
-    distance_outliers <- reactiveVal(NULL)
 
     # 20-color qualitative palette for Leiden clusters
     leiden_palette <- c(
@@ -62,32 +184,42 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
     })
 
     # ---- Donor selector ----
-    output$donor_selector <- renderUI({
+    tissue_donor_statuses <- reactive({
       donors <- get_available_donors()
-      if (length(donors) == 0) {
-        return(div(style = "color: #888; font-style: italic; padding-top: 8px;",
+      comp <- prepared_all()$comp
+      idx <- match(islet_canonical_donor_id(donors), islet_canonical_donor_id(comp$`Case ID`))
+      status <- as.character(comp$`Donor Status`)[idx]
+      status[is.na(status)] <- "?"
+      setNames(status, donors)
+    })
+    output$donor_selector <- renderUI({
+      statuses <- tissue_donor_statuses()
+      donors <- names(statuses)
+      if (!length(donors)) {
+        return(div(style = "color: var(--islet-fg-subtle); font-style: italic; padding-top: 8px;",
                    "No per-donor tissue data available."))
       }
-      pd <- prepared()
-      # Build friendly labels: imageid (Donor Status)
-      donor_labels <- sapply(donors, function(d) {
-        if (!is.null(pd$comp) && "Donor Status" %in% colnames(pd$comp) &&
-            "Case ID" %in% colnames(pd$comp)) {
-          ds_match <- pd$comp$`Donor Status`[pd$comp$`Case ID` == as.integer(d)]
-          ds <- if (length(ds_match) > 0) ds_match[1] else "?"
-          paste0(d, " (", ds, ")")
-        } else {
-          d
-        }
-      })
-      choices <- setNames(donors, donor_labels)
-      selectInput(ns("donor"), "Donor", choices = choices, selected = donors[1])
+      choices <- setNames(donors, paste0(donors, " (", statuses, ")"))
+      current <- isolate(input$donor)
+      selectInput(ns("donor"), "Donor", choices = choices,
+                  selected = if (length(current) && current %in% donors) current else donors[1], width = "100%")
+    })
+
+    # Browser input is accepted only when it is one of the donor partitions
+    # discovered by the server. This check happens before the value reaches a
+    # filesystem path or download filename.
+    selected_donor <- reactive({
+      donor_id <- input$donor
+      if (is.null(donor_id)) return(NULL)
+      if (!islet_valid_scalar_choice(donor_id, get_available_donors(),
+                                     "spatial_donor_invalid")) return(NULL)
+      donor_id
     })
 
     # ---- Leiden resolution selector ----
     output$leiden_res_selector <- renderUI({
-      if (!has_leiden()) return(NULL)
-      nbr <- get_nbr_columns(colnames(prepared()$comp))
+      nbr <- get_nbr_columns(colnames(prepared_all()$comp))
+      if (!length(nbr$leiden)) return(NULL)
       # Available resolutions (e.g., leiden_0.3 -> "0.3")
       res_labels <- gsub("^leiden_", "", nbr$leiden)
       choices <- setNames(nbr$leiden, res_labels)
@@ -95,22 +227,26 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
                   choices = choices, selected = nbr$leiden[2] %||% nbr$leiden[1])
     })
 
+    selected_tissue_keys <- reactive({
+      spatial_donor_object_keys(prepared()$comp, req(selected_donor()))
+    })
+
     # ---- Donor cells reactive (load tissue CSV for selected donor) ----
     donor_cells <- reactive({
-      req(input$donor)
-      load_donor_tissue(input$donor)
+      donor_id <- selected_donor()
+      req(donor_id)
+      cells <- load_donor_tissue(donor_id)
+      if (is.null(cells)) return(NULL)
+      cells <- spatial_tissue_cells_for_objects(cells, selected_tissue_keys())
+      # macrophages merged for the checked markers (owner, 2026-10-27)
+      if ("phenotype" %in% names(cells))
+        cells$phenotype <- phenotype_collapse(cells$phenotype, macrophage_markers())
+      cells
     })
 
     # ---- Donor status for selected donor ----
     donor_status <- reactive({
-      req(input$donor)
-      pd <- prepared()
-      if (!is.null(pd$comp) && "Donor Status" %in% colnames(pd$comp) &&
-          "Case ID" %in% colnames(pd$comp)) {
-        ds <- pd$comp$`Donor Status`[pd$comp$`Case ID` == as.integer(input$donor)]
-        if (length(ds) > 0) return(ds[1])
-      }
-      "?"
+      unname(tissue_donor_statuses()[req(selected_donor())])
     })
 
     # Leiden mapping for tissue scatter: map islet_name -> cluster for core/peri cells
@@ -121,7 +257,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
       req(leiden_col, leiden_col %in% colnames(pd$comp))
 
       # Build islet_key -> cluster mapping for the selected donor
-      donor_id <- input$donor
+      donor_id <- selected_donor()
       req(donor_id)
 
       comp <- pd$comp
@@ -129,7 +265,8 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
       if (!any(donor_mask)) return(NULL)
 
       sub <- comp[donor_mask, c("islet_key", leiden_col), drop = FALSE]
-      setNames(as.character(sub[[leiden_col]]), as.character(sub$islet_key))
+      keys <- base::sub("^Islet_Islet_", "Islet_", as.character(sub$islet_key))
+      setNames(as.character(sub[[leiden_col]]), keys)
     })
 
     # ---- Phenotype filter ----
@@ -147,7 +284,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
     pheno_choice_info <- reactive({
       cells <- tryCatch(donor_cells(), error = function(e) NULL)
       observed <- if (is.null(cells)) character(0) else cells$phenotype
-      phenos <- canonical_phenotype_order(observed)
+      phenos <- phenotype_partition_labels(phenotype_collapse(canonical_phenotype_order(observed), macrophage_markers()))
       counts <- table(factor(observed, levels = phenos))
       list(phenos = phenos, counts = counts)
     })
@@ -158,51 +295,20 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
       if (length(phenos) == 0) return(NULL)
       counts <- info$counts
 
-      # Labels carry the donor's count so a zero-cell phenotype is visibly
-      # present-but-empty rather than silently absent. Values stay canonical.
-      choice_names <- lapply(phenos, function(p) {
-        n <- suppressWarnings(as.integer(counts[p]))
-        if (!is.finite(n)) n <- 0L
-        if (n == 0) {
-          tags$span(p, tags$span(" (0)", style = "color: #999;"),
-                    style = "color: #999;")
-        } else {
-          tags$span(p)
-        }
-      })
-
       # First render applies the hide-by-default set; afterwards the user's
       # selection is preserved verbatim. The old code did
       # `intersect(prev, phenos)` against a per-donor choice list, which left any
       # newly-appearing phenotype permanently unchecked. With a donor-independent
       # list there is nothing to intersect away.
       prev <- isolate(input$pheno_filter)
-      selected_phenos <- if (!is.null(prev)) prev else setdiff(phenos, PHENO_HIDE_DEFAULT)
+      selected_phenos <- if (!is.null(prev)) remap_macrophage_selection(prev, phenos)
+                         else setdiff(phenos, PHENO_HIDE_DEFAULT)
 
-      tagList(
-        div(style = "display: flex; align-items: center; gap: 6px; margin-bottom: 4px;",
-          tags$label("Phenotypes", style = "font-weight: 600; font-size: 13px; margin: 0;"),
-          actionLink(ns("pheno_all"), "All", style = "font-size: 11px;"),
-          span("|", style = "color: #ccc;"),
-          actionLink(ns("pheno_none"), "None", style = "font-size: 11px;")
-        ),
-        div(style = "column-count: 2; column-gap: 8px;",
-          checkboxGroupInput(ns("pheno_filter"), NULL,
-                             choiceNames = choice_names,
-                             choiceValues = as.list(phenos),
-                             selected = selected_phenos,
-                             inline = FALSE)
-        )
-      )
-    })
-
-    observeEvent(input$pheno_all, {
-      updateCheckboxGroupInput(session, "pheno_filter",
-                               selected = pheno_choice_info()$phenos)
-    })
-
-    observeEvent(input$pheno_none, {
-      updateCheckboxGroupInput(session, "pheno_filter", selected = character(0))
+      # Grouped, with All | None per group and for the list (owner, 2026-10-27). Labels carry the donor's count, so
+      # a zero-cell phenotype is visibly present but empty rather than silently absent.
+      phenotype_group_checkboxes(ns("pheno_filter"), phenos, selected = selected_phenos, counts = counts,
+                                 marker_input_id = if (root_has_marker_profile_labels()) ns("mac_markers_filter"),
+                                 markers = isolate(macrophage_markers()))
     })
 
     # ---- Zoom state for tissue scatter ----
@@ -242,7 +348,11 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
     })
 
     # ==== Card 2: Tissue Scatter Plot (ggplot2, rasterized) ====
+    tissue_scatter_width <- reactive({
+      spatial_tissue_width(session$clientData[[paste0("output_", ns("tissue_scatter"), "_width")]])
+    })
     spatial_tissue_scatter_plot <- reactive({
+      width <- tissue_scatter_width()
       cells <- donor_cells()
       req(cells)
 
@@ -259,17 +369,16 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
       if (use_leiden) {
         # Map islet_name -> leiden cluster
         lmap <- islet_leiden_map()
-        if (!is.null(lmap)) {
-          plot_df$cluster <- lmap[plot_df$islet_name]
-          # Tissue cells with no islet get NA cluster
-          plot_df$cluster[is.na(plot_df$cluster)] <- "tissue"
-        } else {
-          plot_df$cluster <- "tissue"
-        }
+        plot_df$cluster <- if (!is.null(lmap)) {
+          lmap[sub("^Islet_Islet_", "Islet_", as.character(plot_df$islet_name))]
+        } else rep(NA_character_, nrow(plot_df))
+        actual_tissue <- !is.na(plot_df$cell_region) & plot_df$cell_region == "tissue"
+        plot_df$cluster[actual_tissue] <- "Tissue"
+        plot_df$cluster[!actual_tissue & is.na(plot_df$cluster)] <- "No Leiden assignment"
       }
 
       # Phenotype filter (only in phenotype mode)
-      selected_phenos <- input$pheno_filter
+      selected_phenos <- phenotype_partition_labels(input$pheno_filter)
       if (!use_leiden && !is.null(selected_phenos) && length(selected_phenos) > 0) {
         plot_df <- plot_df[plot_df$phenotype %in% selected_phenos, , drop = FALSE]
       }
@@ -297,7 +406,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
         if (color_bg && !use_leiden) {
           # Color background cells by phenotype (dimmed)
           bg_phenos <- sort(unique(bg$phenotype))
-          bg_pal <- palette()[bg_phenos]
+          bg_pal <- phenotype_palette_for(bg_phenos, palette())
           bg_pal[is.na(bg_pal)] <- "#CCCCCC"
           p <- p + ggplot2::geom_point(
             data = bg,
@@ -318,12 +427,18 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
       # Foreground layer: colored by phenotype or leiden
       if (nrow(fg) > 0) {
         if (use_leiden && "cluster" %in% colnames(fg)) {
-          cluster_levels <- sort(unique(fg$cluster[fg$cluster != "tissue"]))
-          fg$cluster <- factor(fg$cluster, levels = c(cluster_levels, "tissue"))
-          n_clusters <- length(cluster_levels)
-          pal_colors <- rep_len(leiden_palette, n_clusters)
-          pal <- setNames(pal_colors, cluster_levels)
-          pal["tissue"] <- "#d9d9d9"
+          # Keep every cluster assigned to this donor in the legend, even when
+          # the current region contains no cells from one of its clusters.
+          leiden_col <- input$leiden_res
+          cohort_clusters <- prepared()$comp[[leiden_col]]
+          cluster_levels <- leiden_levels(cohort_clusters)
+          special_levels <- intersect(c("No Leiden assignment", "Tissue"), unique(as.character(fg$cluster)))
+          fg$cluster <- factor(fg$cluster, levels = c(cluster_levels, "No Leiden assignment", "Tissue"))
+          extra_colors <- if (length(cluster_levels) > length(leiden_palette))
+            grDevices::hcl.colors(length(cluster_levels) - length(leiden_palette), "Dynamic") else character()
+          pal <- c(stats::setNames(c(leiden_palette, extra_colors)[seq_along(cluster_levels)], cluster_levels),
+                   "No Leiden assignment" = "#7A7A7A", "Tissue" = "#D9D9D9")
+          legend_breaks <- c(cluster_levels, special_levels)
 
           p <- p + ggplot2::geom_point(
             data = fg,
@@ -331,8 +446,10 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
             size = 0.4, alpha = 0.6,
             inherit.aes = FALSE
           ) +
-          ggplot2::scale_color_manual(values = pal, name = "Cluster", na.value = "#d9d9d9",
-                                        guide = ggplot2::guide_legend(override.aes = list(size = 4)))
+          ggplot2::scale_color_manual(values = pal, breaks = legend_breaks, limits = legend_breaks,
+                                        drop = FALSE, name = "Cluster", na.value = "#7A7A7A",
+                                        guide = ggplot2::guide_legend(ncol = 4, byrow = TRUE,
+                                                                     override.aes = list(size = 4)))
         } else {
           # Phenotype coloring — legend in canonical palette order
           canonical_order <- names(palette())
@@ -344,7 +461,8 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
           }
           legend_phenos <- intersect(canonical_order, present)
           legend_phenos <- c(legend_phenos, setdiff(present, legend_phenos))
-          pal <- palette()[legend_phenos]
+          legend_phenos <- legend_phenos[order(match(phenotype_group(legend_phenos), PHENOTYPE_GROUP_ORDER))]
+          pal <- phenotype_palette_for(legend_phenos, palette())
           pal[is.na(pal)] <- "#CCCCCC"
 
           p <- p + ggplot2::geom_point(
@@ -353,9 +471,10 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
             size = 0.4, alpha = 0.6,
             inherit.aes = FALSE
           ) +
-          ggplot2::scale_color_manual(values = pal, breaks = legend_phenos,
+          ggplot2::scale_color_manual(values = pal, breaks = legend_phenos, labels = function(x) spatial_tissue_legend_labels(x, width),
                                         name = "Phenotype", na.value = "#CCCCCC",
-                                        guide = ggplot2::guide_legend(override.aes = list(size = 4)))
+                                        guide = ggplot2::guide_legend(ncol = spatial_tissue_legend_columns(width), byrow = TRUE,
+                                                                     override.aes = list(size = 4)))
         }
       }
 
@@ -376,156 +495,308 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
           ggplot2::scale_y_reverse()
       }
 
+      donor_id <- selected_donor()
+      req(donor_id)
+      title <- paste0("Donor ", donor_id, " (", ds, ")")
+      counts <- paste0(nrow(fg), " foreground cells | ", nrow(bg), " background cells")
       p + ggplot2::labs(
-          title = paste0("Donor ", input$donor, " (", ds, ")"),
-          subtitle = paste0(nrow(fg), " foreground cells | ",
-                            nrow(bg), " background cells"),
+          title = title, subtitle = counts, alt = paste(title, counts),
           x = expression(paste("X centroid (", mu, "m)")),
           y = expression(paste("Y centroid (", mu, "m)"))
         ) +
         theme_islet() +
         ggplot2::theme(
-          legend.position = "right",
+          # Keep the rightmost x-axis tick inside the tissue PNG at every card width.
+          plot.margin = ggplot2::margin_part(r = 24),
+          legend.position = "bottom",
+          legend.direction = "horizontal",
+          legend.title.position = "top",
           legend.key.size = ggplot2::unit(0.7, "cm")
         )
     })
 
-    output$tissue_scatter <- shiny::renderPlot({ spatial_tissue_scatter_plot() }, height = 800)
+    # Cached across sessions (Plan A Level 2, B3): the 170 k-cell PNG of a donor and drawing options is drawn once
+    # per process. The key is everything spatial_tissue_scatter_plot() reads; the output size is part of it.
+    tissue_scatter_height <- reactive(spatial_tissue_plot_height(spatial_tissue_scatter_plot(), tissue_scatter_width()))
+    output$tissue_scatter <- bindCache(
+      shiny::renderPlot({ spatial_tissue_scatter_plot() }, height = function() tissue_scatter_height(), res = 72, bg = "transparent"),
+      selected_donor(), selected_tissue_keys(), donor_status(), input$region_filter, input$color_by, input$pheno_filter,
+      input$color_background, palette(), has_leiden(), macrophage_markers(), tissue_scatter_width(), tissue_scatter_height(),
+      if (identical(input$color_by, "leiden") && has_leiden()) list(input$leiden_res, islet_leiden_map()) else NULL,
+      scatter_zoom$xmin, scatter_zoom$xmax, scatter_zoom$ymin, scatter_zoom$ymax, islet_theme_mode(),
+      # bindCache supplies its own render dimensions; the auto-height container
+      # initially reports zero. Use the measured card width and calculated
+      # height together so a wider cache bucket cannot shrink the map again.
+      sizePolicy = function(size) c(tissue_scatter_width(), tissue_scatter_height()))
     output$dl_tissue_scatter <- shiny::downloadHandler(
-      filename = function() islet_png_filename(paste0("spatial_tissue_donor_", input$donor %||% "all")),
+      filename = function() {
+        donor_id <- selected_donor()
+        islet_png_filename(paste0("spatial_tissue_donor_", donor_id %||% "all"))
+      },
       content = function(file) {
         p <- spatial_tissue_scatter_plot(); if (is.null(p)) return()
-        ggplot2::ggsave(file, plot = p,
+        islet_ggsave(file, plot = p,
                         width = 12, height = 10,
                         dpi = ISLET_PNG_DIMS$dpi, units = ISLET_PNG_DIMS$units)
       }
     )
 
-    # ==== Card 3: Leiden UMAP (plotly, 1015 islets) ====
+    # ==== Card 3: Leiden UMAP (plotly; the objects in the embedding) ====
     output$leiden_not_available <- renderUI({
       if (!has_leiden()) {
-        return(div(style = "color: #888; font-style: italic; margin-bottom: 10px;",
+        return(div(style = "color: var(--islet-fg-subtle); font-style: italic; margin-bottom: 10px;",
           "Leiden clustering not available in current H5AD. ",
           "Rebuild with build_h5ad_for_app.py after running Leiden clustering."))
       }
       NULL
     })
 
-    output$leiden_umap <- renderPlotly({
-      req(has_leiden())
-      pd <- prepared()
-      comp <- pd$comp
-      req("leiden_umap_1" %in% colnames(comp), "leiden_umap_2" %in% colnames(comp))
+    # One islet-level UMAP (points from islet_umap_plotly(), interleaved so no group hides another): the two
+    # Spatial UMAPs share their marker size and full-width layout. Legends and numeric color bars sit below
+    # the axes so either coloring mode can use the card's full width for the embedding.
+    # Both are linked plots (trajectory_link_plot(), keyed by `.key`).
+    spatial_umap_plotly <- function(plot_df, colour_col, pal, legend_title, title, filename_root,
+                                    colorbar_title = NULL) {
+      fonts <- plotly_islet_fonts()
+      if (is.null(plot_df$.hover)) plot_df$.hover <- paste0(legend_title, ": ", plot_df[[colour_col]], "<br>",
+                               if (colour_col != "donor_status") paste0("Status: ", plot_df$donor_status, "<br>") else "",
+                               plot_df$islet_key)
+      # These titles previously wrapped beside a vertical bar. A horizontal
+      # bar needs one line so the second line does not cross its gradient.
+      if (!is.null(colorbar_title))
+        colorbar_title <- gsub("<br\\s*/?>", " ", colorbar_title, ignore.case = TRUE, perl = TRUE)
+      p <- islet_umap_plotly(plot_df, "umap1", "umap2", colour_col, pal, ".hover", key = ".key",
+                             colorbar_title = colorbar_title)
+      # Numeric colors use the same lower strip as categorical legends.
+      if (is.numeric(plot_df[[colour_col]])) {
+        p <- plotly::plotly_build(p)
+        p$x$data <- lapply(p$x$data, function(tr) {
+          if (!is.null(tr$marker$colorbar))
+            tr$marker$colorbar <- utils::modifyList(tr$marker$colorbar, list(
+              orientation = "h", x = 0.5, xanchor = "center", y = -0.3, yanchor = "bottom",
+              len = 0.8, thickness = 14, title = list(side = "top"),
+              tickfont = list(size = ISLET_FONT_SIZES$dense_min)))
+          tr
+        })
+      }
+      p <- p %>%
+        layout(
+          font = fonts$global,
+          title = list(text = title, font = fonts$title),
+          margin = list(l = 30, r = 10, t = 50, b = 110, autoexpand = FALSE),
+          xaxis = list(title = list(text = "UMAP 1", font = fonts$axis_title), domain = c(0, 1),
+                       zeroline = FALSE, showgrid = FALSE, showticklabels = FALSE, ticks = "",
+                       showline = FALSE, constrain = "domain"),
+          yaxis = list(title = list(text = "UMAP 2", font = fonts$axis_title),
+                       zeroline = FALSE, showgrid = FALSE, showticklabels = FALSE, ticks = "",
+                       showline = FALSE, scaleanchor = "x", scaleratio = 1,
+                       constrain = "domain"),
+          legend = list(title = list(text = legend_title, font = fonts$legend_title, side = "top"),
+                        orientation = "h", font = fonts$legend_text,
+                        x = 0.5, xanchor = "center", y = -0.3, yanchor = "bottom",
+                        itemsizing = "constant", tracegroupgap = 2)
+        ) %>%
+        plotly_islet_config(filename_root)
+      p <- trajectory_link_plot(p, ns)
+      # Plotly otherwise expands each plot's lower margin independently. Measure
+      # the rendered guides (including wrapped donor legends) and reserve only
+      # the space needed by the taller one, equally on both plots. Afterplot also
+      # runs on resize and coloring changes; equal margins need no further draw.
+      paired_plotly_guides(p, c(ns("leiden_umap"), ns("spatial_umap_immune")))
+    }
 
-      leiden_col <- input$leiden_res %||% {
+    current_leiden_col <- function(comp) {
+      input$leiden_res %||% {
         nbr <- get_nbr_columns(colnames(comp))
         nbr$leiden[2] %||% nbr$leiden[1]
       }
-      req(leiden_col %in% colnames(comp))
+    }
 
-      # Filter by donor status
-      plot_comp <- comp
-      if (!is.null(input$groups) && "Donor Status" %in% colnames(plot_comp)) {
-        plot_comp <- plot_comp[plot_comp$`Donor Status` %in% input$groups, , drop = FALSE]
-      }
-
-      umap1 <- suppressWarnings(as.numeric(plot_comp$leiden_umap_1))
-      umap2 <- suppressWarnings(as.numeric(plot_comp$leiden_umap_2))
-      cluster <- as.character(plot_comp[[leiden_col]])
-
-      plot_df <- data.frame(
-        umap1 = umap1, umap2 = umap2, cluster = cluster,
-        donor_status = if ("Donor Status" %in% colnames(plot_comp)) as.character(plot_comp$`Donor Status`) else "",
-        islet_key = if ("islet_key" %in% colnames(plot_comp)) as.character(plot_comp$islet_key) else "",
-        stringsAsFactors = FALSE
-      )
-      plot_df <- plot_df[is.finite(plot_df$umap1) & is.finite(plot_df$umap2), , drop = FALSE]
-      if (nrow(plot_df) == 0) return(plotly_islet_empty("No UMAP data"))
-
-      # Sort cluster levels numerically
-      cluster_levels <- sort(unique(plot_df$cluster))
-      plot_df$cluster <- factor(plot_df$cluster, levels = cluster_levels)
-      n_clusters <- length(cluster_levels)
-      pal_colors <- rep_len(leiden_palette, n_clusters)
-      pal <- setNames(pal_colors, cluster_levels)
-
-      res_label <- gsub("^leiden_", "", leiden_col)
-
-      fonts <- plotly_islet_fonts()
-      plot_ly(plot_df, x = ~umap1, y = ~umap2, color = ~cluster,
-              colors = pal,
-              text = ~paste0("Cluster: ", cluster, "<br>",
-                             "Status: ", donor_status, "<br>",
-                             islet_key),
-              hoverinfo = "text",
-              type = "scatter", mode = "markers",
-              marker = list(size = 3, opacity = 0.7)) %>%
-        layout(
-          font = fonts$global,
-          title = list(text = paste0("Leiden ", res_label, " (", nrow(plot_df), " islets)"),
-                       font = fonts$title),
-          xaxis = list(title = list(text = "UMAP 1", font = fonts$axis_title),
-                       zeroline = FALSE, showgrid = FALSE, showticklabels = FALSE,
-                       showline = FALSE, constrain = "domain"),
-          yaxis = list(title = list(text = "UMAP 2", font = fonts$axis_title),
-                       zeroline = FALSE, showgrid = FALSE, showticklabels = FALSE,
-                       showline = FALSE, scaleanchor = "x", scaleratio = 1,
-                       constrain = "domain"),
-          legend = list(title = list(text = "Cluster", font = fonts$legend_title),
-                        font = fonts$legend_text,
-                        itemsizing = "trace",
-                        tracegroupgap = 2)
-        ) %>%
-        plotly_islet_config(paste0("leiden_umap_", res_label))
-    })
-
-    # ==== Donor Status UMAP (static ggplot, mirrors trajectory tab) ====
-    spatial_umap_donor_plot <- reactive({
+    # The objects in the embedding (UMAP coordinates), for the checked donor statuses.
+    spatial_umap_rows <- reactive({
       req(has_leiden())
-      pd <- prepared()
-      comp <- pd$comp
+      comp <- nbr_comp()
       req("leiden_umap_1" %in% colnames(comp), "leiden_umap_2" %in% colnames(comp))
-
-      plot_comp <- comp
-      if (!is.null(input$groups) && "Donor Status" %in% colnames(plot_comp)) {
-        plot_comp <- plot_comp[plot_comp$`Donor Status` %in% input$groups, , drop = FALSE]
-      }
-
-      umap1 <- suppressWarnings(as.numeric(plot_comp$leiden_umap_1))
-      umap2 <- suppressWarnings(as.numeric(plot_comp$leiden_umap_2))
-      ds <- if ("Donor Status" %in% colnames(plot_comp)) as.character(plot_comp$`Donor Status`) else rep("?", nrow(plot_comp))
-
-      plot_df <- data.frame(umap1 = umap1, umap2 = umap2, donor_status = ds, stringsAsFactors = FALSE)
-      plot_df <- plot_df[is.finite(plot_df$umap1) & is.finite(plot_df$umap2), , drop = FALSE]
-      if (nrow(plot_df) == 0) return(NULL)
-
-      plot_df$donor_status <- factor(plot_df$donor_status, levels = c("ND", "Aab+", "T1D"))
-
-      ggplot(plot_df, aes(x = umap1, y = umap2, color = donor_status)) +
-        geom_point(alpha = 0.6, size = 1.0) +
-        scale_color_manual(values = donor_colors_reactive()) +
-        scale_x_continuous(expand = expansion(mult = 0.02)) +
-        scale_y_continuous(expand = expansion(mult = 0.02)) +
-        coord_fixed() +
-        labs(x = "UMAP 1", y = "UMAP 2", color = "Status") +
-        guides(color = guide_legend(override.aes = list(size = 3))) +
-        theme_islet() +
-        theme(axis.text = element_blank(), axis.ticks = element_blank(),
-              panel.grid = element_blank(), axis.line = element_blank())
+      umap1 <- suppressWarnings(as.numeric(comp$leiden_umap_1))
+      umap2 <- suppressWarnings(as.numeric(comp$leiden_umap_2))
+      keep <- is.finite(umap1) & is.finite(umap2)
+      comp <- comp[keep, , drop = FALSE]
+      comp$.umap1 <- umap1[keep]
+      comp$.umap2 <- umap2[keep]
+      comp$.key <- trajectory_link_key(comp$`Case ID`, comp$islet_key)
+      comp
     })
-    output$spatial_umap_donor <- renderPlot({ spatial_umap_donor_plot() })
-    output$dl_spatial_umap_donor <- downloadHandler(
-      filename = function() islet_png_filename("spatial_umap_donor"),
-      content = function(file) {
-        p <- spatial_umap_donor_plot(); if (is.null(p)) return()
-        ggplot2::ggsave(file, plot = p,
-                        width = ISLET_PNG_DIMS$width, height = ISLET_PNG_DIMS$height,
-                        dpi = ISLET_PNG_DIMS$dpi, units = ISLET_PNG_DIMS$units)
-      }
-    )
 
-    # ==== Card 3 (bottom): Cluster Composition ====
-    output$cluster_composition <- renderPlotly({
+    # Offer only the colourings the served root has (the UI lists them all).
+    observe({
+      choices <- spatial_umap_colour_choices(colnames(prepared()$comp))
+      if (setequal(unlist(choices), unlist(SPATIAL_UMAP_COLOR_CHOICES))) return()
+      for (id in c("umap_color_left", "umap_color_right")) {
+        current <- isolate(input[[id]])
+        fallback <- if (id == "umap_color_left") "leiden" else
+          intersect(c("immune_frac_peri", "donor_status"), unlist(choices))[1]
+        updateSelectInput(session, id, choices = choices,
+                          selected = if (!is.null(current) && current %in% unlist(choices)) current else fallback)
+      }
+    })
+
+    # One UMAP figure colored by `key` (a SPATIAL_UMAP_COLOR_CHOICES value).
+    spatial_umap_figure <- function(key, filename_root) {
+      comp <- spatial_umap_rows()
+      allowed <- unlist(unname(spatial_umap_colour_choices(colnames(comp))))  # names are the labels
+      if (!islet_valid_scalar_choice(key, allowed, "spatial_umap_colour_invalid")) key <- "leiden"
+      if (nrow(comp) == 0) return(trajectory_link_plot(plotly_islet_empty("No UMAP data"), ns))
+      label <- names(allowed)[match(key, allowed)]
+      status <- as.character(comp$`Donor Status`)
+      plot_df <- data.frame(umap1 = comp$.umap1, umap2 = comp$.umap2, donor_status = status,
+                            islet_key = as.character(comp$islet_key), .key = comp$.key, stringsAsFactors = FALSE)
+      donor <- paste0(comp$`Case ID`, " (", status, ")")
+      object_line <- paste0("Donor ", donor, "<br>", plot_df$islet_key)
+      title_n <- function(t) paste0(t, " (", format(nrow(plot_df), big.mark = ","), " objects)")
+      discrete <- function(values, levels, pal, legend_title, title = title_n(label)) {
+        plot_df$colour <- factor(values, levels = levels)
+        plot_df$.hover <- paste0(legend_title, ": ", ifelse(is.na(values), "not recorded", values), "<br>",
+                                 object_line)
+        spatial_umap_plotly(plot_df, "colour", pal, legend_title, title, filename_root)
+      }
+      continuous <- function(values, legend_title, colorbar_title, cap = FALSE, log_scale = FALSE, digits = 3,
+                             missing_text = "not recorded") {
+        values <- suppressWarnings(as.numeric(values))
+        values[!is.finite(values)] <- NA
+        colour <- values
+        if (cap && any(!is.na(values))) {
+          # Skewed (most bands hold no immune cell): saturate at the 95th percentile; hover shows the true value.
+          top <- stats::quantile(values, 0.95, names = FALSE, na.rm = TRUE)
+          colour <- pmin(values, if (top > 0) top else max(values, na.rm = TRUE))
+        }
+        if (log_scale) colour <- log10(pmax(values, 1))
+        plot_df$colour <- colour
+        plot_df$.hover <- paste0(legend_title, ": ", ifelse(is.na(values), missing_text, signif(values, digits)),
+                                 "<br>", object_line)
+        spatial_umap_plotly(plot_df, "colour", NULL, legend_title, title_n(legend_title), filename_root,
+                            colorbar_title = colorbar_title)
+      }
+
+      switch(key,
+        leiden = {
+          leiden_col <- current_leiden_col(comp)
+          req(leiden_col %in% colnames(comp))
+          cluster <- as.character(comp[[leiden_col]])
+          lv <- leiden_levels(cluster)
+          discrete(cluster, lv, setNames(rep_len(leiden_palette, length(lv)), lv), "Cluster",
+                   title_n(paste("Leiden", gsub("^leiden_", "", leiden_col))))
+        },
+        donor_status = {
+          lv <- intersect(c("ND", "Aab+", "T1D"), status)
+          discrete(status, lv, donor_colors_reactive()[lv], "Donor status")
+        },
+        donor = {
+          ids <- unique(data.frame(id = comp$`Case ID`, status = status, label = donor))
+          ids <- ids[order(match(ids$status, c("ND", "Aab+", "T1D")), suppressWarnings(as.numeric(ids$id))), ]
+          discrete(donor, ids$label, setNames(rep_len(leiden_palette, nrow(ids)), ids$label), "Donor")
+        },
+        n_aab = {
+          n <- suppressWarnings(as.integer(round(as.numeric(comp$n_aab))))
+          lv <- as.character(sort(unique(n[!is.na(n)])))
+          discrete(as.character(n), lv, setNames(viridisLite::viridis(length(lv), begin = 0.15, end = 0.95), lv),
+                   "Autoantibodies")
+        },
+        age_group = {
+          g <- as.character(comp$age_group)
+          lv <- intersect(c("<13", ">=13"), g)
+          lv <- c(lv, setdiff(sort(unique(g[!is.na(g)])), lv))
+          discrete(g, lv, setNames(rep_len(c("#E69F00", "#56B4E9", "#009E73", "#CC79A7"), length(lv)), lv),
+                   "Age group")
+        },
+        race_ethnicity = {
+          g <- as.character(comp[[key]])
+          g[!nzchar(g)] <- NA
+          lv <- sort(unique(g[!is.na(g)]))
+          discrete(g, lv, setNames(rep_len(c("#E69F00", "#56B4E9", "#009E73", "#CC79A7", "#F0E442", "#0072B2",
+                                             "#D55E00"), length(lv)), lv), label)
+        },
+        gender = {
+          g <- as.character(comp$gender)
+          g <- ifelse(g %in% c("F", "Female"), "Female", ifelse(g %in% c("M", "Male"), "Male", NA))
+          discrete(g, intersect(c("Female", "Male"), g), c(Female = "#CC79A7", Male = "#009E73"), "Sex")
+        },
+        HbA1c_percent = {
+          v <- suppressWarnings(as.numeric(comp$HbA1c_percent))
+          v[!is.na(v) & v <= 0] <- NA  # two donors' HbA1c is recorded as 0: not measured
+          continuous(v, label, "HbA1c (%)")
+        },
+        immune_frac_peri = continuous(comp$immune_frac_peri, label, "Immune<br>proportion", cap = TRUE),
+        immune_frac_core = continuous(comp$immune_frac_core, label, "Immune<br>proportion", cap = TRUE),
+        total_cells_core = continuous(comp$total_cells_core, label, "Core cells<br>(log10)", log_scale = TRUE),
+        islet_diam_um = continuous(comp$islet_diam_um, "Diameter (\u00b5m)", "Diameter<br>(\u00b5m)"),
+        age = continuous(comp$age, label, "Age<br>(years)"),
+        BMI = continuous(comp$BMI, label, "BMI"),
+        C_peptide_ng_mL = continuous(comp$C_peptide_ng_mL, label, "C-peptide<br>(ng/mL)"),
+        # ND and Aab+ donors have no diabetes, hence no duration (gray).
+        t1d_duration_years = continuous(comp$t1d_duration_years, label, "T1D duration<br>(years)",
+                                        missing_text = ifelse(status == "T1D", "not recorded", "no T1D")),
+        continuous(comp[[key]], label, sub(" (", "<br>(", label, fixed = TRUE))
+      )
+    }
+
+    # Output ids keep their earlier names (the browser check and downloads name them); each now has a Color by.
+    output$leiden_umap <- renderPlotly({
+      spatial_umap_figure(input$umap_color_left %||% "leiden", "spatial_umap_left")
+    })
+    output$spatial_umap_immune <- renderPlotly({
+      spatial_umap_figure(input$umap_color_right %||% "immune_frac_peri", "spatial_umap_right")
+    })
+
+    # ---- Linked UMAPs: one validated selection route (hover stays in the browser, www/trajectory-links.js) ----
+    spatial_link_selection_key <- function() {
+      info <- selected_islet()
+      if (is.null(info)) return(NULL)
+      key <- trajectory_link_key(info$case_id, info$islet_key)
+      if (length(key) != 1L || is.na(key)) NULL else key
+    }
+    send_spatial_link_state <- function() {
+      session$sendCustomMessage(ns("linked_state"), list(
+        key = spatial_link_selection_key(), active = identical(active_tab(), "Spatial")))
+    }
+    observeEvent(input$linked_click, {
+      req(identical(active_tab(), "Spatial"))
+      event <- input$linked_click
+      key <- event$key
+      rows <- tryCatch(spatial_umap_rows(), error = function(e) NULL)
+      if (!is.character(key) || length(key) != 1L || is.na(key) ||
+          !is.character(event$source) || length(event$source) != 1L ||
+          !(event$source %in% ns(c("leiden_umap", "spatial_umap_immune"))) || is.null(rows) ||
+          !(key %in% rows$.key)) {
+        islet_log_validation_failure("spatial_link_invalid")
+        send_spatial_link_state()
+        return()
+      }
+      row <- rows[match(key, rows$.key), , drop = FALSE]
+      select_islet_from_key(as.character(row$`Case ID`), as.character(row$islet_key), prepared, selected_islet)
+      send_spatial_link_state()
+    }, ignoreInit = TRUE)
+    observeEvent(input$linked_ready, { send_spatial_link_state() }, ignoreInit = TRUE)
+    observe({ send_spatial_link_state() })
+    observeEvent(input$clear_link_selection, {
+      selected_islet(NULL)
+      send_spatial_link_state()
+    })
+
+    # The segmentation map of the selected object, under the UMAPs. Only while this tab is active: its outputs are
+    # root-level and shared with the Plot and Trajectory panels.
+    output$segmentation_viewer_panel <- renderUI({
+      if (!identical(active_tab(), "Spatial")) return(NULL)
+      info <- selected_islet()
+      if (is.null(info)) return(NULL)
+      segmentation_viewer_panel_ui(info, ns("clear_segmentation"), layout = "wide",
+                                    selected_palette = isolate(phenotype_palette_name()))
+    })
+    observeEvent(input$clear_segmentation, { selected_islet(NULL) })
+
+    # ==== Cluster card, Composition view: each Leiden cluster's mean core phenotype proportions ====
+    # The owner kept it (2026-10-20: "There still needs to be a cluster composition plot"): it is how a cluster is
+    # read, although its endocrine bars restate what the clusters are built from. The Membership views sit beside it.
+    cluster_composition_plot <- function() {
       req(has_leiden())
       pd <- prepared()
       comp <- pd$comp
@@ -544,6 +815,8 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
 
       # Get phenotype proportion columns (prop_*), filtered by selected phenotypes
       prop_cols <- grep("^prop_", colnames(plot_comp), value = TRUE)
+      prop_labels <- sub("^prop_", "", prop_cols)
+      prop_cols <- prop_cols[prop_labels %in% phenotype_partition_labels(prop_labels)]
       if (length(prop_cols) == 0) {
         return(plotly_islet_empty("No phenotype proportion data"))
       }
@@ -555,10 +828,13 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
         }
       }
 
+      # Objects outside the embedding (under ten core cells on a composition root) have no cluster.
+      plot_comp <- plot_comp[!is.na(plot_comp[[leiden_col]]), , drop = FALSE]
+      if (nrow(plot_comp) == 0) return(plotly_islet_empty("No clustered objects"))
       cluster <- as.character(plot_comp[[leiden_col]])
 
       # Compute mean phenotype proportions per cluster
-      cluster_levels <- sort(unique(cluster))
+      cluster_levels <- leiden_levels(cluster)
       mat <- matrix(NA_real_, nrow = length(prop_cols), ncol = length(cluster_levels),
                     dimnames = list(prop_cols, cluster_levels))
       for (cl in cluster_levels) {
@@ -589,18 +865,29 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
 
       # Use active phenotype palette where available
       pheno_present <- unique(bar_df$phenotype)
-      pal <- palette()[pheno_present]
-      pal[is.na(pal)] <- "#CCCCCC"
+      pal <- phenotype_palette_for(pheno_present, palette())
 
       canonical_order <- names(palette())
       ordered_phenos <- intersect(canonical_order, keep_phenos)
       ordered_phenos <- c(ordered_phenos, setdiff(keep_phenos, canonical_order))
-      bar_df$phenotype <- factor(bar_df$phenotype, levels = rev(ordered_phenos))
+      # One trace per phenotype, under its group in the legend (owner, 2026-10-27): a click on a group's title shows
+      # or hides the whole group.
+      ordered_phenos <- ordered_phenos[order(match(phenotype_group(ordered_phenos), PHENOTYPE_GROUP_ORDER))]
+      bar_df$cluster <- factor(bar_df$cluster, levels = cluster_levels)
 
       fonts <- plotly_islet_fonts()
-      plot_ly(bar_df, x = ~cluster, y = ~proportion, color = ~phenotype,
-              colors = pal,
-              type = "bar") %>%
+      p <- plot_ly()
+      titled <- character(0)
+      for (ph in ordered_phenos) {
+        d <- bar_df[bar_df$phenotype == ph, , drop = FALSE]
+        g <- phenotype_group(ph)
+        p <- add_trace(p, x = d$cluster, y = d$proportion, type = "bar", name = phenotype_text(ph),
+                       marker = list(color = unname(pal[ph])), legendgroup = g,
+                       legendgrouptitle = if (!(g %in% titled)) list(text = g),
+                       hovertemplate = paste0(phenotype_text(ph), "<br>Cluster %{x}: %{y:.3f}<extra></extra>"))
+        titled <- union(titled, g)
+      }
+      p %>%
         layout(
           font = fonts$global,
           barmode = "stack",
@@ -612,9 +899,93 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
           # Up to 12 reviewer-facing phenotype entries — use the dense floor directly rather than
           # a max() formula that already evaluates to it.
           legend = list(font = list(size = ISLET_FONT_SIZES$dense_min),
-                        title = list(text = "", font = fonts$legend_title))
+                        title = list(text = "", font = fonts$legend_title),
+                        groupclick = "toggleitem", tracegroupgap = 6)
         ) %>%
         plotly_islet_config("cluster_composition")
+    }
+
+    # ==== Cluster membership (owner review, 2026-10-20) ====
+    # Replaced a mean-composition-by-cluster chart that plotted back the endocrine shares the clusters are built
+    # from. Each cluster's objects by donor status (or by donor): which composition states are disease-associated,
+    # and whether any belongs to a single donor.
+    cluster_membership_data <- reactive({
+      req(has_leiden())
+      comp <- nbr_comp()
+      leiden_col <- input$leiden_res %||% {
+        nbr <- get_nbr_columns(colnames(comp))
+        nbr$leiden[2] %||% nbr$leiden[1]
+      }
+      req(leiden_col %in% colnames(comp))
+      m <- cluster_membership(comp, leiden_col)
+      req(m)
+      m$leiden_col <- leiden_col
+      m
+    })
+
+    output$cluster_composition <- renderPlotly({
+      cluster_composition_plot()
+    })
+
+    output$cluster_membership <- renderPlotly({
+      by <- input$cluster_view %||% "status"
+      m <- cluster_membership_data()
+      fonts <- plotly_islet_fonts()
+      donors <- m$donors
+      hover_cluster <- paste0("Cluster ", donors$cluster, ": ", donors$objects, " objects, ", donors$donors,
+                              " donors; largest donor ", donors$top_donor, " holds ",
+                              sprintf("%.0f%%", 100 * donors$top_donor_share))
+      p <- plot_ly()
+      if (identical(by, "donor")) {
+        comp <- nbr_comp()
+        cl <- as.character(comp[[m$leiden_col]]); ok <- !is.na(cl)
+        d <- as.data.frame(table(cluster = cl[ok], donor = as.character(comp$`Case ID`[ok])), stringsAsFactors = FALSE)
+        d <- d[d$Freq > 0, , drop = FALSE]
+        d$share <- d$Freq / donors$objects[match(d$cluster, as.character(donors$cluster))]
+        status_of <- tapply(as.character(comp$`Donor Status`), as.character(comp$`Case ID`), `[`, 1)
+        donor_ids <- names(status_of)[order(match(status_of, STATUS_ORDER), suppressWarnings(as.numeric(names(status_of))))]
+        pal <- rep_len(leiden_palette, length(donor_ids))
+        for (i in seq_along(donor_ids)) {
+          s <- d[d$donor == donor_ids[i], , drop = FALSE]
+          if (!nrow(s)) next
+          p <- p %>% add_trace(x = s$cluster, y = s$share, type = "bar",
+                               name = paste0(donor_ids[i], " (", status_of[donor_ids[i]], ")"),
+                               marker = list(color = pal[i]),
+                               hovertemplate = paste0("Donor ", donor_ids[i], " (", status_of[donor_ids[i]], ")<br>",
+                                                      "Cluster %{x}: %{y:.0%} of its objects<extra></extra>"))
+        }
+        legend_title <- "Donor"
+      } else {
+        bs <- m$by_status
+        dcols <- donor_colors_reactive()
+        for (s in levels(bs$status)) {
+          b <- bs[bs$status == s, , drop = FALSE]
+          p <- p %>% add_trace(x = as.character(b$cluster), y = b$share, type = "bar", name = s,
+                               marker = list(color = dcols[s]),
+                               text = hover_cluster[match(as.character(b$cluster), as.character(donors$cluster))],
+                               customdata = b$objects,
+                               hovertemplate = paste0(s, ": %{customdata} objects (%{y:.0%})<br>%{text}<extra></extra>"),
+                               textposition = "none")
+        }
+        legend_title <- "Status"
+      }
+      # Each cluster's donor count above its bar.
+      p %>% add_annotations(x = as.character(donors$cluster), y = 1, text = paste0(donors$donors, " d"),
+                            showarrow = FALSE, yanchor = "bottom", font = list(size = ISLET_FONT_SIZES$dense_min)) %>%
+        layout(
+          font = fonts$global, barmode = "stack",
+          title = list(text = paste0("Cluster membership by ", if (identical(by, "donor")) "donor" else "donor status",
+                                     " (Leiden ", sub("^leiden_", "", m$leiden_col), ")"),
+                       font = fonts$title),
+          margin = list(t = 70),
+          xaxis = list(title = list(text = "Cluster", font = fonts$axis_title), tickfont = fonts$axis_tick,
+                       type = "category", categoryorder = "array", categoryarray = levels(donors$cluster)),
+          yaxis = list(title = list(text = "Proportion of the cluster's objects", font = fonts$axis_title),
+                       tickfont = fonts$axis_tick, range = c(0, 1.08), tickformat = ".0%"),
+          legend = list(title = list(text = legend_title, font = fonts$legend_title),
+                        font = list(size = ISLET_FONT_SIZES$dense_min))
+        ) %>%
+        plotly_islet_config("cluster_membership")
     })
 
     # ---- Download handler ----
@@ -634,7 +1005,7 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
       },
       content = function(file) {
         df <- tryCatch(nbr_comp(), error = function(e) NULL)
-        sel_phenos <- input$pheno_filter
+        sel_phenos <- phenotype_partition_labels(input$pheno_filter)
 
         nbr <- get_nbr_columns(colnames(df %||% data.frame()))
         metric_cols <- unlist(nbr, use.names = FALSE)
@@ -642,25 +1013,23 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
         # Restrict the per-phenotype metric families to the selected phenotypes,
         # matching the tissue scatter and Card B composition. Columns that carry
         # no phenotype (immune_frac_*, leiden_*, totals) always pass through.
-        if (!is.null(sel_phenos) && length(sel_phenos) > 0) {
-          metric_cols <- metric_cols[vapply(metric_cols, function(cl) {
-            ph <- extract_phenotype_from_column(cl)
-            is.null(ph) || identical(ph, cl) || ph %in% sel_phenos
-          }, logical(1))]
-        }
+        metric_cols <- metric_cols[vapply(metric_cols, function(cl) {
+          ph <- extract_phenotype_from_column(cl)
+          is.null(ph) || identical(ph, cl) || ph %in% sel_phenos
+        }, logical(1))]
 
         keep_cols <- c("Case ID", "Donor Status", "islet_key", "islet_diam_um",
                        "total_cells_core", "total_cells_peri", metric_cols)
         keep_cols <- intersect(unique(keep_cols), colnames(df %||% data.frame()))
-        out <- if (is.null(df)) NULL else df[, keep_cols, drop = FALSE]
+        out <- if (is.null(df)) NULL else phenotype_filter_conflict_columns(df[, keep_cols, drop = FALSE])
 
         write_islet_csv(file, out, islet_csv_header(
           "Spatial Neighborhood — per-islet metrics",
           paste("Donor groups:", paste(input$groups %||% "(all)", collapse = ", ")),
-          paste("Min cells per islet (core+peri):", input$nbr_min_cells %||% 1),
+          paste("Endocrine objects:", paste(sort(unique(as.character(prepared()$comp$object_class %||% "Islet"))), collapse = ", ")),
           paste("Phenotypes:", if (is.null(sel_phenos) || length(sel_phenos) == 0)
                                  "(none selected — no per-phenotype columns)"
-                               else paste(sel_phenos, collapse = ", ")),
+                               else paste(phenotype_text(sel_phenos), collapse = ", ")),
           paste("Rows:", if (is.null(out)) 0 else nrow(out), "islets"),
           "Scope: all donors in the selected groups (the tissue scatter above shows one donor at a time)."
         ))
@@ -675,17 +1044,10 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
     nbr_comp <- reactive({
       pd <- prepared()
       req(pd$comp)
-      comp <- pd$comp
+      comp <- phenotype_filter_conflict_columns(pd$comp)
       if (!is.null(input$groups) && "Donor Status" %in% colnames(comp))
         comp <- comp[comp$`Donor Status` %in% input$groups, , drop = FALSE]
-      # Global min cells filter
-      min_cells <- input$nbr_min_cells %||% 1
-      if (min_cells > 1) {
-        tc_core <- if ("total_cells_core" %in% colnames(comp)) comp$total_cells_core else NA
-        tc_peri <- if ("total_cells_peri" %in% colnames(comp)) comp$total_cells_peri else NA
-        tc <- ifelse(is.finite(tc_core), tc_core, 0) + ifelse(is.finite(tc_peri), tc_peri, 0)
-        comp <- comp[is.finite(tc) & tc >= min_cells, , drop = FALSE]
-      }
+      # No min-cells filter since 2026-10-17: the endocrine-object classes (prepared()) select the objects.
       comp
     })
 
@@ -731,6 +1093,11 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
         )
       }
       recs <- lapply(ez_cols, build)
+      # The shared retired-phenotype gate: every neighborhood selector, the
+      # composition filter, both composition plots and the CSV exports read
+      # phenotype_options(), so filtering here keeps them all on the 12 labels.
+      recs <- Filter(function(r) phenotype_is_kept(r$label) && !phenotype_is_unclassified(r$label), recs)
+      if (length(recs) == 0) return(list())
       recs <- recs[order(sapply(recs, function(r) r$label))]
       names(recs) <- sapply(recs, function(r) r$label)
       recs
@@ -741,125 +1108,106 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
       opts <- phenotype_options()
       if (length(opts) == 0) return(character(0))
       vec <- vapply(opts, function(o) o$safe, character(1))
-      stats::setNames(vec, vapply(opts, function(o) o$label, character(1)))
+      stats::setNames(vec, phenotype_text(vapply(opts, function(o) o$label, character(1))))
     })
 
-    # ---- Intermediate reactive for Card B: enrichment/proportion summary ----
-    enrich_summary <- reactive({
+    # ---- Card B: donor-level values behind the bar chart and the donor heatmap ----
+    # One row per donor and phenotype: the mean over the donor's objects (avoids pseudoreplication; an object-level
+    # median is 0 for rare immune types because most objects have none of them). Immune phenotypes only: the endocrine
+    # and exocrine classes are left out (owner, 2026-10-20).
+    # The band enrichment z uses the cohort's share of each phenotype (enrich_z_*) or, with Baseline "Own tissue",
+    # the donor's own tissue share (own_tissue_enrich_z(); owner review, 2026-10-20).
+    enrich_donor_values <- reactive({
       comp <- nbr_comp()
       req(comp, "Donor Status" %in% colnames(comp), "Case ID" %in% colnames(comp))
-
-      clip <- isTRUE(input$enrich_clip)
-      stat_mode <- input$enrich_stat %||% "Median"
       region <- input$enrich_region %||% "peri"
-
-      # Card B phenotype filter — controls which phenotypes appear in BOTH the
-      # bar chart and the heatmap (both consume enrich_summary()). The default
-      # hidden set (Acinar etc.) is applied via the checkbox's initial `selected`
-      # in output$enrich_pheno_filter; here we just honor the current selection.
-      # A NULL selection ("None" clicked, or the filter not yet mounted) means
-      # "show nothing" — every phenotype is skipped below.
-      sel <- input$enrich_phenos
-
-      statuses <- unique(comp$`Donor Status`)
-      comp_cols <- colnames(comp)
+      own <- identical(region, "peri") && identical(input$enrich_baseline %||% "cohort", "own")
+      profile <- if (own) donor_distance_profile() else NULL
+      if (own) req(profile)
+      sel <- phenotype_partition_labels(input$enrich_phenos)
       rows <- list()
-
       for (itm in phenotype_options()) {
         if (!(itm$label %in% sel)) next
-        # Select column based on region
-        if (region == "peri") {
-          col <- itm$enrich      # enrichment z-score (peri)
-        } else if (region == "core") {
-          col <- itm$prop_core   # core proportion
-        } else {
-          col <- itm$peri_prop   # peri proportion
-        }
-        if (is.null(col) || is.na(col) || !(col %in% comp_cols)) next
-
-        for (ds in statuses) {
-          mask <- comp$`Donor Status` == ds
-          vals <- comp[[col]][mask]
-          donors <- comp$`Case ID`[mask]
-          finite_mask <- is.finite(vals)
-          vals <- vals[finite_mask]
-          donors <- donors[finite_mask]
-          if (region == "peri" && clip) {
-            clip_mask <- vals >= -5 & vals <= 5
-            vals <- vals[clip_mask]
-            donors <- donors[clip_mask]
-          }
-          if (length(vals) == 0) next
-
-          # Aggregate to donor-level means first (avoids pseudoreplication;
-          # islet-level median is 0 for rare immune types because >50% of islets
-          # have no cells of that type)
-          donor_means <- tapply(vals, donors, mean, na.rm = TRUE)
-          donor_means <- donor_means[is.finite(donor_means)]
-          n <- length(donor_means)
-          if (n == 0) next
-
-          if (stat_mode == "Median") {
-            z_summary <- median(donor_means)
-            q <- quantile(donor_means, c(0.25, 0.75))
-            z_lo <- q[1]
-            z_hi <- q[2]
-          } else {
-            z_summary <- mean(donor_means)
-            se <- if (n > 1) sd(donor_means) / sqrt(n) else 0
-            z_lo <- z_summary - se
-            z_hi <- z_summary + se
-          }
-          rows[[length(rows) + 1]] <- data.frame(
-            col = col, cell_type = itm$label, donor_status = ds,
-            z_summary = z_summary, z_lo = z_lo, z_hi = z_hi, n = n,
-            stringsAsFactors = FALSE
-          )
-        }
+        if (itm$label %in% NON_IMMUNE_LABELS) next
+        col <- switch(region, peri = itm$enrich, core = itm$prop_core, itm$peri_prop)
+        if (is.null(col) || is.na(col) || !(col %in% colnames(comp))) next
+        vals <- if (own) own_tissue_enrich_z(comp, itm$safe, itm$label, profile) else comp[[col]]
+        means <- enrichment_donor_means(vals, comp$`Case ID`, comp$`Donor Status`)
+        if (is.null(means)) next
+        rows[[length(rows) + 1]] <- data.frame(
+          col = if (own) paste0("own_tissue_", col) else col, cell_type = itm$label,
+          means, stringsAsFactors = FALSE)
       }
       if (length(rows) == 0) return(NULL)
       do.call(rbind, rows)
     })
 
-    # Card B CSV: exactly the donor-aggregated matrix both the bar chart and the
-    # heatmap render (enrich_summary()), not the pre-aggregation islet rows.
+    # ---- Card B: summary across donors (median and IQR, or mean and SEM) ----
+    enrich_summary <- reactive({
+      dv <- enrich_donor_values()
+      req(dv)
+      stat_mode <- input$enrich_stat %||% "Median"
+      groups <- split(dv, list(dv$cell_type, dv$donor_status), drop = TRUE)
+      out <- do.call(rbind, lapply(groups, function(g) {
+        v <- g$value; n <- length(v)
+        if (stat_mode == "Median") {
+          q <- stats::quantile(v, c(0.25, 0.75), names = FALSE); s <- stats::median(v); lo <- q[1]; hi <- q[2]
+        } else {
+          s <- mean(v); se <- if (n > 1) stats::sd(v) / sqrt(n) else 0; lo <- s - se; hi <- s + se
+        }
+        data.frame(col = g$col[1], cell_type = g$cell_type[1], donor_status = g$donor_status[1],
+                   z_summary = s, z_lo = lo, z_hi = hi, n = n, stringsAsFactors = FALSE)
+      }))
+      # Keep the phenotype order of phenotype_options().
+      out[order(match(out$cell_type, names(phenotype_options())), match(out$donor_status, STATUS_ORDER)), ,
+          drop = FALSE]
+    })
+
+    enrich_measure_label <- function() {
+      switch(input$enrich_region %||% "peri",
+             peri = if (identical(input$enrich_baseline %||% "cohort", "own")) "Enrichment z (own tissue)"
+                    else "Enrichment z (cohort)",
+             core = "Proportion (core)", "Proportion (peri-islet)")
+    }
+
+    # Card B CSV: the per-donor values and the summary the two plots render.
     output$dl_enrichment_csv <- downloadHandler(
       filename = function() paste0("spatial_enrichment_",
                                    format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
       content = function(file) {
+        dv <- tryCatch(enrich_donor_values(), error = function(e) NULL)
         es <- tryCatch(enrich_summary(), error = function(e) NULL)
-        region <- input$enrich_region %||% "peri"
         stat_mode <- input$enrich_stat %||% "Median"
         out <- NULL
-        if (!is.null(es) && nrow(es) > 0) {
-          out <- data.frame(
-            phenotype    = es$cell_type,
-            donor_status = es$donor_status,
-            source_column = es$col,
-            summary      = es$z_summary,
-            lo           = es$z_lo,
-            hi           = es$z_hi,
-            n_donors     = es$n,
-            stringsAsFactors = FALSE)
-          # Name the interval columns after the statistic that produced them.
-          names(out)[names(out) == "summary"] <-
-            if (stat_mode == "Median") "median_of_donor_means" else "mean_of_donor_means"
-          names(out)[names(out) == "lo"] <- if (stat_mode == "Median") "q25" else "mean_minus_sem"
-          names(out)[names(out) == "hi"] <- if (stat_mode == "Median") "q75" else "mean_plus_sem"
+        if (!is.null(dv) && nrow(dv) > 0) {
+          out <- rbind(
+            data.frame(level = "donor", phenotype = dv$cell_type, donor_status = dv$donor_status,
+                       case_id = dv$case_id, source_column = dv$col, value = dv$value, lo = NA_real_,
+                       hi = NA_real_, n_donors = NA_integer_, stringsAsFactors = FALSE),
+            data.frame(level = paste0(tolower(stat_mode), "_of_donor_means"), phenotype = es$cell_type,
+                       donor_status = es$donor_status, case_id = NA_character_, source_column = es$col,
+                       value = es$z_summary, lo = es$z_lo, hi = es$z_hi, n_donors = es$n,
+                       stringsAsFactors = FALSE))
         }
         write_islet_csv(file, out, islet_csv_header(
-          "Spatial Card B — phenotype enrichment / proportion by donor status",
-          paste("Region:", switch(region, peri = "peri-islet enrichment z-score",
-                                  core = "core proportion", "peri-islet proportion")),
-          paste("Statistic:", stat_mode, "of per-donor means"),
+          "Spatial — phenotype composition & enrichment",
+          paste("Measure:", enrich_measure_label()),
+          paste("Interval:", if (stat_mode == "Median") "lo/hi = 25th/75th percentile of donor means"
+                             else "lo/hi = mean -/+ SEM of donor means"),
           paste("Donor groups:", paste(input$groups %||% "(all)", collapse = ", ")),
-          paste("Min cells per islet (core+peri):", input$nbr_min_cells %||% 1),
-          paste("Phenotypes shown:", paste(input$enrich_phenos %||% "(none)", collapse = ", ")),
-          paste("Display clip to z in [-5, 5]:", if (isTRUE(input$enrich_clip)) "ON" else "OFF"),
-          "Values are aggregated to per-donor means FIRST, then summarised across donors (avoids pseudoreplication)."
+          paste("Endocrine objects:", paste(sort(unique(as.character(prepared()$comp$object_class %||% "Islet"))), collapse = ", ")),
+          paste("Phenotypes shown:", paste(phenotype_text(intersect(phenotype_partition_labels(input$enrich_phenos),
+                                                                  names(phenotype_options()))) %||% "(none)", collapse = ", ")),
+          paste("Bar-chart axis range:", if (identical(input$enrich_axis_range %||% "bulk", "all"))
+                  "Fit every donor value" else "Fit 99% of donor values (display only)"),
+          "All finite object values are included in each donor mean, including extreme enrichment z scores.",
+          "Rows: level=donor is each donor's mean over its objects; the other level summarizes those donor means."
         ))
       }
     )
+
+    # The card's phenotypes: the immune ones (NON_IMMUNE_LABELS left out; owner, 2026-10-20).
+    enrich_labels <- function() sort(phenotype_partition_labels(setdiff(names(phenotype_options()), NON_IMMUNE_LABELS)))
 
     # ---- Card B phenotype filter (checkbox group shared by bar chart + heatmap) ----
     # Mirrors the tissue-scatter output$phenotype_filter. Choices are the
@@ -867,263 +1215,256 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
     # Default hides the same bulk classes as the tissue scatter so the shared
     # proportion scale is not dominated by Acinar's exocrine abundance.
     output$enrich_pheno_filter <- renderUI({
-      labels <- sort(names(phenotype_options()))
+      labels <- enrich_labels()
       if (length(labels) == 0) return(NULL)
-      hide_default <- c("Acinar", "Ductal", "Endocrine", "T cell", "Unknown")
       prev <- isolate(input$enrich_phenos)
-      selected <- if (!is.null(prev)) intersect(prev, labels) else setdiff(labels, hide_default)
+      selected <- if (!is.null(prev)) remap_macrophage_selection(prev, labels) else labels
+      # Grouped, with All | None per group and for the list (owner, 2026-10-27).
       tagList(
-        div(style = "display: flex; align-items: center; gap: 6px; margin-bottom: 4px;",
-          tags$label("Phenotypes shown", style = "font-weight: 600; font-size: 13px; margin: 0;"),
-          actionLink(ns("enrich_pheno_all"), "All", style = "font-size: 11px;"),
-          span("|", style = "color: #ccc;"),
-          actionLink(ns("enrich_pheno_none"), "None", style = "font-size: 11px;")
-        ),
-        div(style = "column-count: 3; column-gap: 12px;",
-          checkboxGroupInput(ns("enrich_phenos"), NULL,
-                             choices = labels, selected = selected, inline = FALSE)
-        )
-      )
-    })
-
-    observeEvent(input$enrich_pheno_all, {
-      updateCheckboxGroupInput(session, "enrich_phenos",
-                               selected = sort(names(phenotype_options())))
-    })
-    observeEvent(input$enrich_pheno_none, {
-      updateCheckboxGroupInput(session, "enrich_phenos", selected = character(0))
+        tags$label("Phenotypes shown", style = "font-weight: 600; font-size: 13px; margin: 0 0 2px;"),
+        phenotype_group_checkboxes(ns("enrich_phenos"), labels, selected = selected,
+                                   marker_input_id = if (root_has_marker_profile_labels()) ns("mac_markers_enrich"),
+                                   markers = isolate(macrophage_markers())))
     })
 
     # ---- Neighborhood cards UI (conditional on data availability) ----
+    # Layout (Oct 2026 streamlining): the Neighborhood Analysis control bar sits
+    # directly above the three islet-level cards it drives (point size and
+    # transparency reach the scatter and the distance box plot; the outlier
+    # toggle reaches the enrichment bars and the distance box plot). The
+    # composition card and the distance-profile card follow without their own
+    # section headings. Each panel and card's explanatory prose lives in its own
+    # "?" popover (card_help()), not inline.
     output$neighborhood_cards <- renderUI({
       if (!has_neighborhood()) return(NULL)
 
-      # section_heading helper (inline — cannot share with UI function directly)
-      sec_heading <- function(step, title, subtitle) {
-        div(style = "margin-bottom: 14px; margin-top: 22px; padding-bottom: 8px; border-bottom: 2px solid #d0e0f0;",
-          div(style = "display: flex; align-items: baseline; gap: 10px;",
-            span(step,
-                 style = paste0("display: inline-block; background: linear-gradient(135deg, #4477AA, #5599CC);",
-                                " color: white; font-weight: 700; font-size: 14px; padding: 2px 10px;",
-                                " border-radius: 12px; min-width: 28px; text-align: center;")),
-            span(title, style = "font-weight: 700; font-size: 18px;")
-          ),
-          tags$small(subtitle, style = "color: #777; display: block; margin-top: 4px;")
-        )
-      }
+      card_style <- "padding: 15px; margin-bottom: 15px; overflow: visible; height: 100%; box-sizing: border-box;"
+      card_title <- function(txt, ...) div(style = "display: flex; align-items: center; gap: 4px; margin: 0 0 8px 0; align-self: center;",
+        h5(card_heading_text(txt), style = "font-size: 15px; font-weight: 600; margin: 0;"),
+        card_help(paste(txt, "help"), ..., unclassified_help_ui()))
+      ctrl_row   <- "display: flex; gap: 6px 18px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 4px;"
+      dl_csv <- function(id) div(style = "margin-top: 6px;",
+        downloadButton(ns(id), "Download CSV", style = "font-size: 12px; padding: 3px 10px;"))
 
       tagList(
-        # ==== Global filter for neighborhood cards ====
-        # The "Exclude outliers" checkbox is the non-namespaced mirror of the
-        # Plot/Trajectory controls — wired up by app.R synchronisation
-        # observers so all three move together. Cards A (z-score) and C
-        # (z on log1p(distance)) honour it; Card B's "Clip z > 5" is a
-        # display saturation, kept separate.
+        # ==== Section heading ====
+        # The section's own Data / View panels were removed with the outlier box plots (owner review, 2026-10-20):
+        # every remaining control chooses what one card plots, so it sits on that card. The donor status and
+        # endocrine-object selection come from the Data controls at the top of the tab.
         fluidRow(column(12,
-          div(class = "card", style = "padding: 12px 15px; margin-bottom: 10px; margin-top: 10px; display: flex; align-items: center; gap: 20px; overflow: visible;",
-            span(style = "font-weight: 600; font-size: 15px; white-space: nowrap;", "Neighborhood Analysis"),
-            numericInput(ns("nbr_min_cells"), "Min cells/islet", value = 1, min = 1, max = 100, step = 1, width = "130px"),
-            sliderInput(ns("nbr_pt_size"), "Point size", min = 2, max = 12, value = 5, step = 1, width = "150px"),
-            sliderInput(ns("nbr_pt_alpha"), "Point transparency", min = 0, max = 0.95, value = 0.6, step = 0.05, width = "150px"),
-            tags$div(title = GLOBAL_OUTLIER_TOOLTIP, style = "min-width: 200px;",
-              checkboxInput("spatial_remove_outliers",
-                            "Exclude outliers",
-                            value = FALSE)
-            ),
-            tags$div(style = "min-width: 230px;",
-              sliderInput("spatial_outlier_z", "Outlier z-threshold",
-                          min = 0.5, max = 10, value = 3, step = 0.5, width = "220px")
-            ),
-            uiOutput(ns("nbr_islet_count"))
-          )
+          div(style = "display: flex; align-items: baseline; gap: 12px; margin: 18px 0 10px;",
+            h4("Neighborhood Analysis", style = "margin: 0; font-weight: 600;"),
+            uiOutput(ns("nbr_islet_count"), inline = TRUE))
         )),
 
-        # ==== Card A: Immune Infiltration Overview ====
-        fluidRow(column(12, sec_heading(
-          "A", "Peri-Islet Phenotype Enrichment",
-          "Per-phenotype peri-zone enrichment across disease stages, with peri vs core proportion scatter."
-        ))),
+        # ==== Row 1: insulitis, insulitis by beta-cell content, immune gradient ====
         fluidRow(style = "display: flex; flex-wrap: wrap;",
-          column(6,
-            div(class = "card", style = "padding: 15px; margin-bottom: 15px; overflow: visible; height: 100%; box-sizing: border-box;",
-              div(style = "display: flex; gap: 15px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 8px;",
-                div(style = "flex: 1; min-width: 180px;",
-                  # Populated server-side from phenotype_choices().
-                  selectInput(ns("infiltration_phenotype"), "Phenotype (peri enrichment z)",
-                              choices = NULL, width = "100%"),
-                  uiOutput(ns("infiltration_pheno_hint"))
-                ),
-                checkboxInput(ns("infiltration_show_outlier_table"),
-                              "Show excluded-outlier table", value = FALSE),
-                tags$small(style = "color: #666; flex-basis: 100%;",
-                  "Outlier exclusion follows the global toggle above (Tukey 1.5×IQR per donor status — enrichment z is already standardised, so the IQR fence is used instead of the modified z-score).")
-              ),
-              plotlyOutput(ns("infiltration_bars"), height = "400px"),
-              div(style = "margin-top: 6px;",
-                downloadButton(ns("dl_infiltration_csv"), "Download CSV",
-                               style = "font-size: 12px; padding: 3px 10px;")),
-              uiOutput(ns("infiltration_outlier_info"))
+          column(4,
+            div(class = "card", style = card_style,
+              card_title("Insulitis prevalence",
+                tags$p("Each donor's proportion of the selected endocrine objects with at least the chosen number of",
+                       " immune cells in the core and the 20 µm band. Immune cells are every T Cell, B Cell,",
+                       " Macrophage and other leukocyte, subtyped or not. Bars are donor means ± SEM and each",
+                       " point is a donor, so every donor counts once; the p value is a Kruskal-Wallis test on the",
+                       " donor proportions."),
+                tags$p("The threshold follows nPOD's criterion of 15 CD45+ cells around an islet. It is a cell",
+                       " count, so small objects rarely reach it: with Clusters selected the proportions fall. Uncheck",
+                       " Cluster in the Data controls to count Islets only.")),
+              div(style = ctrl_row,
+                sliderInput(ns("insulitis_threshold"), "Immune cells per object (at least)", min = 1, max = 50,
+                            value = 15, step = 1, width = "100%")),
+              plotlyOutput(ns("insulitis_bars"), height = "420px"),
+              dl_csv("dl_insulitis_csv")
             )
           ),
-          column(6,
-            div(class = "card", style = "padding: 15px; margin-bottom: 15px; overflow: visible; height: 100%; box-sizing: border-box;",
-              div(style = "display: flex; gap: 15px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 8px;",
-                div(style = "flex: 1; min-width: 180px;",
-                  # Populated server-side from phenotype_choices().
-                  selectInput(ns("scatter_phenotype"), "Phenotype (peri vs core)",
-                              choices = NULL, width = "100%"),
-                  uiOutput(ns("scatter_pheno_hint"))
-                ),
-                checkboxInput(ns("scatter_sqrt"), "Sqrt scale", value = TRUE),
-                checkboxInput(ns("scatter_trend"), "Trend lines", value = FALSE)
-              ),
-              plotlyOutput(ns("infiltration_scatter"), height = "400px")
+          column(4,
+            div(class = "card", style = card_style,
+              card_title("Immune cells and beta-cell content",
+                tags$p("For each donor, the mean immune proportion of the 20 µm band around its Insulin-containing",
+                       " Islets and around its Insulin-deficient Islets, joined by a line. An object is insulin-deficient",
+                       " when beta cells are under the chosen proportion of its core's Endocrine Beta, Alpha, Delta and CHGA⁺",
+                       " hormone-negative cells; the two groups are the endocrine objects of the Data controls. A donor",
+                       " with only one kind of object is a single point."),
+                tags$p("In T1D, insulitis is expected mostly around islets that still hold beta cells.")),
+              div(style = ctrl_row,
+                sliderInput(ns("beta_cut"), "Insulin-deficient below this beta-cell proportion", min = 0, max = 0.5,
+                            value = 0.1, step = 0.05, width = "100%")),
+              plotlyOutput(ns("beta_immune"), height = "420px"),
+              dl_csv("dl_beta_immune_csv")
+            )
+          ),
+          column(4,
+            div(class = "card", style = card_style,
+              card_title("Cell distribution around islets",
+                tags$p("For each donor and each distance from the nearest endocrine object's border, the chosen",
+                       " cells' proportion of all cells there, divided by the same proportion in the donor's own tissue (its",
+                       " cells outside every endocrine object and its band). 1, the dashed line, is the donor's",
+                       " tissue level; above 1 the cells gather there. Lines are the median of donors with their",
+                       " IQR. Core holds the cells inside objects."),
+                tags$p("The dotted line uses Donor For Tissue And Immune Gradient above the Data Controls, so",
+                       " changing the donor shows where that donor sits against its status. Hover gives its cell",
+                       " counts; a point resting on fewer than 20 of the chosen cells is faded, as one donor's B Cell or",
+                       " T Cell CD4⁺ cells in a bin are often only a few."),
+                tags$p("Dividing by each donor's own tissue separates gathering at islets from a donor having more",
+                       " selected cells everywhere. The All immune cells option retains its original immune definition;",
+                       if (root_has_terminal_review()) " Panel undetected counts as a cell of its own. It reads per-cell data, so the Endocrine objects selector does"
+                       else " Unclassified choices use their specified source populations. It reads per-cell data, so the Endocrine objects selector does",
+                       " not apply.")),
+              div(style = ctrl_row,
+                selectInput(ns("gradient_phenotype"), "Cells", choices = isolate(gradient_choices()), selected = "all",
+                            width = "100%")),
+              plotlyOutput(ns("immune_gradient"), height = "480px"),
+              dl_csv("dl_gradient_csv")
             )
           )
         ),
+
+        # ==== Row 2: phenotype composition (one card, two plots) ====
+        # The phenotype filter and the Region / Summary radios feed
+        # enrich_summary(), which BOTH plots consume.
         fluidRow(column(12,
-          div(style = "background: #f0f6ff; padding: 10px 15px; border-radius: 6px; margin-bottom: 20px; font-size: 13px; color: #555;",
-            tags$em("Immune infiltration quantifies the proportion of immune cells among all cells in the peri-islet zone (20\u00b5m expansion) and islet core. Higher fractions indicate increased immune surveillance or active infiltration.")
+          div(class = "card", style = card_style,
+            div(style = ctrl_row,
+              card_title("Phenotype composition & enrichment",
+                tags$p("The selected phenotypes in the core or the 20 \u00b5m band. The left chart summarizes",
+                       " each donor status across its donors; the heatmap shows each donor, grouped by status, so the",
+                       " spread behind each bar is visible. Each donor's value is the mean over its objects."),
+                tags$p(tags$strong("Enrichment z"),
+                       " (peri-islet mode) compares each phenotype's count in an object's band with the count expected",
+                       " from a reference proportion: z = (observed \u2212 expected) / \u221aexpected. z > 0 = more than",
+                       " expected. Baseline Cohort uses the phenotype's proportion of all analyzed cells in the cohort, so",
+                       " a donor with more of it everywhere scores high: it measures how many there are near islets.",
+                       " Own tissue uses the donor's own proportion outside every endocrine object and its band: it",
+                       " measures whether they gather at islets. Proportion modes show the raw fraction (0\u20131)",
+                       " of each compartment's cells."),
+                tags$p("The endocrine and exocrine classes are left out. All finite object values are included in",
+                       " each donor mean; the points on the bars show those donor means. Axis range changes only",
+                       " the bar chart's display: Fit 99% of donor values",
+                       " marks off-scale donor means with open triangles whose hover gives their actual values;",
+                       " Fit every donor value shows the full range. The heatmap and CSV retain the full values.",
+                       " The phenotype checkboxes and Region / Summary choices apply to both plots.")),
+              radioButtons(ns("enrich_region"), "Region",
+                           c("Peri-islet (enrichment z)" = "peri",
+                             "Core (proportion)" = "core",
+                             "Peri-islet (proportion)" = "peri_prop"),
+                           selected = "peri", inline = TRUE),
+              conditionalPanel(
+                condition = paste0("input['", ns("enrich_region"), "'] == 'peri'"),
+                radioButtons(ns("enrich_baseline"), "Baseline",
+                             c("Cohort" = "cohort", "Own tissue" = "own"), selected = "cohort", inline = TRUE)
+              ),
+              radioButtons(ns("enrich_stat"), "Summary", c("Median", "Mean"),
+                           selected = "Median", inline = TRUE),
+              radioButtons(ns("enrich_axis_range"), "Axis range",
+                           choices = c("Fit 99% of donor values" = "bulk", "Fit every donor value" = "all"),
+                           selected = "bulk", inline = TRUE)
+            ),
+            uiOutput(ns("enrich_pheno_filter")),
+            fluidRow(
+              column(6, plotlyOutput(ns("enrichment_bars"), height = "500px")),
+              column(6,
+                uiOutput(ns("enrichment_heatmap_plot")),
+                dl_csv("dl_enrichment_csv"))
+            )
           )
         )),
 
-        # ==== Card B: Immune Cell Enrichment by Type ====
-        fluidRow(column(12, sec_heading(
-          "B", "Phenotype Composition & Enrichment",
-          "Which phenotypes are present in islet core vs peri-islet zones, and which are enriched vs tissue-wide background?"
-        ))),
-        # Shared phenotype filter — governs BOTH plots below. Default hides bulk
-        # classes (Acinar etc.) so the shared color/axis scale is driven by the
-        # immune/endocrine classes rather than exocrine abundance.
+        # ==== Row 3: tissue-wide distance profile ====
         fluidRow(column(12,
-          div(class = "card", style = "padding: 8px 15px; margin-bottom: 10px; overflow: visible;",
-            uiOutput(ns("enrich_pheno_filter"))
-          )
-        )),
-        fluidRow(style = "display: flex; flex-wrap: wrap;",
-          column(6,
-            div(class = "card", style = "padding: 15px; margin-bottom: 15px; overflow: visible; height: 100%; box-sizing: border-box;",
-              div(style = "display: flex; gap: 15px; align-items: center; flex-wrap: wrap; margin-bottom: 8px;",
-                radioButtons(ns("enrich_region"), "Region",
-                             c("Peri-islet (enrichment z)" = "peri",
-                               "Core (proportion)" = "core",
-                               "Peri-islet (proportion)" = "peri_prop"),
-                             selected = "peri", inline = TRUE),
-                radioButtons(ns("enrich_stat"), "Summary", c("Median", "Mean"),
-                             selected = "Median", inline = TRUE),
-                conditionalPanel(
-                  condition = paste0("input['", ns("enrich_region"), "'] == 'peri'"),
-                  checkboxInput(ns("enrich_clip"), "Clip extreme z > 5", value = TRUE)
+          div(class = "card", style = card_style,
+            # The Senior-ported per-cell tissue-wide density / composition. CODEX phenotypes only.
+            div(style = ctrl_row,
+              card_title("Distance-to-islet profile",
+                tags$p("Per-cell signed distance-to-islet on a symlog axis \u2014 a density split by disease status",
+                       " (per phenotype or all cells) or a phenotype composition (stacked bars, one facet per status,",
+                       " zero-anchored at the islet border), spanning islet interior to bulk tissue. Negative = inside",
+                       " islet, positive = outside; the dashed line marks the border. Pooled per cell (descriptive)",
+                       " \u2014 every cell counts once, so donors with more cells weigh more. For a donor-fair view see",
+                       " Cell distribution around islets. Download CSV exports the plotted table (density or",
+                       " composition) with its settings in a # header."),
+                tags$p(tags$strong("Group by"),
+                       if (root_has_terminal_review()) " Phenotype lists retained cell types, including Panel undetected (the endocrine"
+                       else " Phenotype lists retained cell types, including the Unclassified family (the endocrine",
+                       " and exocrine classes are left out);",
+                       " Marker+ lists every panel marker, all 31 being measured in every donor, a cell counting as",
+                       if (root_has_background_positivity()) paste0(" positive when its log value exceeds the image's",
+                         " own background peak by three background widths; E-cadherin when at the epithelial edge or",
+                         " above (the lower edge of the image's E-cadherin-expressing population) and panCK above a",
+                         " two-component mixture gate on its log values, both floored at the image's empty-slide null.")
+                       else " positive at 0.10 or above on the cohort marker scale."),
+                tags$p(tags$strong("Y-axis Proportion."),
+                       " In composition bars it is the proportion of all cells at that distance that are of the phenotype",
+                       " or positive for the marker, so a flat profile means an even mix and a peak means the cells",
+                       " gather there. Each phenotype or marker has its own row and y-axis, so a rare one is not",
+                       " dwarfed by a common one; the row's ND, Aab+ and T1D columns use that one scale. In density curves it is the proportion of the status's cells of that class",
+                       " per \u00b5m: where those cells lie, which also follows how much tissue lies at each distance."),
+                tags$p(tags$strong("Distance to."),
+                       " Nearest Islet (the default) measures each cell to the nearest Islet's border; inside an",
+                       " Islet it is negative. Nearest Islet or Cluster also counts the Clusters, which are small and",
+                       " scattered through the tissue, so most cells beyond 20 \u00b5m are then measured to a Cluster",
+                       " and the profile around Islets is blurred."),
+                tags$p("Both views run to 200 \u00b5m outside the border. Composition bars are 5 \u00b5m wide;",
+                       paste0(" Density curves use Gaussian smoothing (", CD_DENSITY_BW_UM,
+                              " µm bandwidth) across the border. The CSV includes observed counts and smoothed values."),
+                       "The dashed line is the border and the",
+                       " dotted line the outer edge of the 20 \u00b5m peri-islet band."))
+            ),
+            tagList(
+              div(class = "distance-profile-controls",
+                control_grid(columns = 3,
+                  control_group("Distance To",
+                    # Older roots carry only distance to Islet or Cluster.
+                    if (cell_distance_has_islet_distance())
+                      radioButtons(ns("dist_to"), NULL,
+                                   choices = c("Nearest Islet" = "signed_dist_islet",
+                                               "Nearest Islet or Cluster" = "signed_dist"),
+                                   selected = "signed_dist_islet", inline = TRUE)
+                  ),
+                  control_group("Plot",
+                    radioButtons(ns("dist_ptype"), NULL,
+                                 choices = c("Density curves" = "density",
+                                             "Composition bars" = "composition"),
+                                 selected = "density", inline = TRUE)
+                  ),
+                  control_group("Disease Status",
+                    checkboxGroupInput(ns("dist_status"), NULL,
+                                       choices = c("ND", "Aab+", "T1D"),
+                                       selected = c("ND", "Aab+", "T1D"), inline = TRUE)
+                  ),
+                  control_group("Group By",
+                    radioButtons(ns("dist_mode"), NULL,
+                                 choices = c("Phenotype" = "phenotype", "Marker+" = "marker"),
+                                 selected = "phenotype", inline = TRUE)
+                  ),
+                  control_group("Y-Axis",
+                    radioButtons(ns("dist_norm"), NULL,
+                                 choices = c("Proportion" = "prop", "Raw count" = "count"),
+                                 selected = "prop", inline = TRUE)
+                  ),
+                  conditionalPanel(
+                    condition = "input.dist_ptype == 'density'", ns = ns,
+                    control_group("Show",
+                      # Populated by the phenotype/marker mode observer below.
+                      selectInput(ns("dist_group"), tags$span(class = "sr-only", "Group by"), choices = NULL, width = "100%"))
+                  )
                 )
               ),
-              plotlyOutput(ns("enrichment_bars"), height = "500px")
-            )
-          ),
-          column(6,
-            div(class = "card", style = "padding: 15px; margin-bottom: 15px; height: 100%; box-sizing: border-box;",
-              div(style = "display: flex; align-items: center; justify-content: space-between; gap: 10px;",
-                h5("Heatmap", style = "font-size: 15px; margin-top: 0; margin-bottom: 0;"),
-                checkboxInput(ns("enrich_show_values"), "Show values", value = TRUE)
-              ),
-              plotlyOutput(ns("enrichment_heatmap"), height = "520px"),
-              div(style = "margin-top: 6px;",
-                downloadButton(ns("dl_enrichment_csv"), "Download CSV",
-                               style = "font-size: 12px; padding: 3px 10px;"))
-            )
-          )
-        ),
-        fluidRow(column(12,
-          div(style = "background: #f0f6ff; padding: 10px 15px; border-radius: 6px; margin-bottom: 20px; font-size: 13px; color: #555;",
-            tags$em("Enrichment z-scores (peri-islet mode) compare observed immune cell counts in the peri-islet zone vs expected counts based on tissue-wide proportions (Poisson model). z > 0 = enriched; z < 0 = depleted. Core and peri-islet proportion modes show raw cell type fractions (0\u20131) within each compartment.")
-          )
-        )),
-
-        # ==== Card C: Immune Proximity to Islets ====
-        fluidRow(column(12, sec_heading(
-          "C", "Phenotype Proximity to Islet",
-          "Left: per-islet minimum distance to nearest peri-islet cells of each phenotype. Right: per-cell signed distance-to-islet on a symlog axis — a density (by disease status) or a phenotype composition, spanning islet interior to bulk tissue."
-        ))),
-        fluidRow(style = "display: flex; flex-wrap: wrap;",
-          column(6,
-            div(class = "card", style = "padding: 15px; margin-bottom: 15px; overflow: visible; height: 100%; box-sizing: border-box;",
-              # Populated server-side: "Immune (all)" + every phenotype with min_dist_*.
-              selectInput(ns("distance_metric"), "Distance to nearest",
-                          choices = NULL, width = "100%"),
-              uiOutput(ns("distance_pheno_hint")),
-              checkboxInput(ns("distance_show_outlier_table"),
-                            "Show excluded-outlier table", value = FALSE),
-              tags$small(style = "color: #666;",
-                "Outlier exclusion follows the global toggle above (robust |z| from median/MAD on log(1+distance), per donor status — two-sided; threshold from the slider). Excluded points still appear as faint × markers."),
-              plotlyOutput(ns("distance_boxplot"), height = "420px"),
-              div(style = "margin-top: 6px;",
-                downloadButton(ns("dl_distance_csv"), "Download CSV",
-                               style = "font-size: 12px; padding: 3px 10px;")),
-              uiOutput(ns("distance_outlier_info"))
-            )
-          ),
-          column(6,
-            div(class = "card", style = "padding: 15px; margin-bottom: 15px; overflow: visible; height: 100%; box-sizing: border-box;",
-              # Two views: the donor-averaged KDE (default) or the Senior-ported
-              # per-cell tissue-wide density/composition. CODEX phenotypes only.
-              radioButtons(ns("dist_view"), "View",
-                           choices = c("Donor-averaged KDE" = "kde",
-                                       "Per-cell distance" = "cellwise"),
-                           selected = "kde", inline = TRUE),
               conditionalPanel(
-                condition = "input.dist_view == 'kde'", ns = ns,
-                selectInput(ns("kde_immune_type"), "Phenotype",
-                            choices = NULL, width = "100%"),
-                uiOutput(ns("kde_pheno_hint")),
-                radioButtons(ns("kde_metric"), NULL, inline = TRUE, selected = "shape",
-                             choices = c("Distribution shape" = "shape",
-                                         "Cell abundance" = "abundance"))
-              ),
-              conditionalPanel(
-                condition = "input.dist_view == 'cellwise'", ns = ns,
-                fluidRow(
-                  column(6, radioButtons(ns("dist_mode"), "Group by",
-                                         choices = c("Phenotype" = "phenotype", "Marker+" = "marker"),
-                                         selected = "phenotype", inline = TRUE)),
-                  column(6, radioButtons(ns("dist_norm"), "Y-axis",
-                                         choices = c("Proportion of class" = "prop", "Raw count" = "count"),
-                                         selected = "prop", inline = TRUE))
-                ),
-                radioButtons(ns("dist_ptype"), "Plot",
-                             choices = c("Density curves" = "density",
-                                         "Composition bars" = "composition"),
-                             selected = "density", inline = TRUE),
-                # dist_group / dist_comp_items choices are populated server-side by
-                # observeEvent(input$dist_mode) (phenotypes vs markers).
-                conditionalPanel(
-                  condition = "input.dist_ptype == 'density'", ns = ns,
-                  selectInput(ns("dist_group"), "Show", choices = NULL, width = "100%")
-                ),
-                conditionalPanel(
-                  condition = "input.dist_ptype == 'composition'", ns = ns,
-                  # Flow the (up to ~20) checkboxes into as many ~120px columns
-                  # as fit, instead of one tall column. Targets the options-group
-                  # so it survives the observeEvent(dist_mode) rebuild.
-                  tags$style(HTML(paste0(
-                    ".cd-comp-cols,.cd-comp-cols .shiny-input-checkboxgroup,",
-                    ".cd-comp-cols .shiny-options-group{width:100%;max-width:none;",
-                    "display:block;box-sizing:border-box;}",
-                    ".cd-comp-cols .shiny-options-group{column-width:100px;column-gap:16px;}",
-                    ".cd-comp-cols .checkbox{break-inside:avoid;margin:2px 0;}"))),
-                  tags$div(class = "cd-comp-cols",
-                           checkboxGroupInput(ns("dist_comp_items"), "Show",
-                                              choices = NULL))
-                ),
-                checkboxGroupInput(ns("dist_status"), "Disease status",
-                                   choices = c("ND", "Aab+", "T1D"),
-                                   selected = c("ND", "Aab+", "T1D"), inline = TRUE)
-              ),
-              plotlyOutput(ns("immune_distance_kde"), height = "520px")
-            )
-          )
-        ),
-        fluidRow(column(12,
-          div(style = "background: #f0f6ff; padding: 10px 15px; border-radius: 6px; margin-bottom: 20px; font-size: 13px; color: #555;",
-            tags$em("Left: Distance metrics measure minimum Euclidean distance (\u00b5m) from islet core centroid to nearest peri-islet immune cells. NAs indicate no cells of that type in the peri-islet zone. Right: per-cell signed distance-to-islet on a symlog axis — a density split by disease status (per phenotype or all cells) or a phenotype composition (stacked bars, one facet per status, zero-anchored at the islet border). Negative = inside islet, positive = outside; the dashed line marks the border. Pooled per cell (descriptive) — for donor-fair group comparison see Card A.")
+                condition = "input.dist_ptype == 'composition'", ns = ns,
+                # Flow the marker checkboxes into as many ~100px columns as fit, instead of one tall column; the
+                # phenotypes are grouped (phenotype_group_checkboxes()). output$dist_comp_items_ui draws either.
+                tags$style(HTML(paste0(
+                  ".cd-comp-cols .pheno-groups{grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:10px 18px;}",
+                  ".cd-marker-options,.cd-marker-options .shiny-input-checkboxgroup,",
+                  ".cd-marker-options .shiny-options-group{width:100%;max-width:none;",
+                  "display:block;box-sizing:border-box;}",
+                  ".cd-marker-options .shiny-options-group{column-width:100px;column-gap:16px;}",
+                  ".cd-marker-options .checkbox{break-inside:avoid;margin:2px 0;}"))),
+                tags$div(class = "cd-comp-cols", uiOutput(ns("dist_comp_items_ui")))
+              )
+            ),
+            uiOutput(ns("distance_profile_plot")),
+            dl_csv("dl_distance_profile_csv")
           )
         ))
       )
@@ -1132,541 +1473,310 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
     # ---- Islet count display ----
     output$nbr_islet_count <- renderUI({
       comp <- nbr_comp()
-      n <- if (!is.null(comp)) nrow(comp) else 0
-      span(style = "color: #555; font-size: 13px; white-space: nowrap;",
-           paste0(formatC(n, big.mark = ","), " islets"))
+      # Count islets with neighborhood metrics. `comp` also carries QuPath
+      # composition rows for islets without a paired core+peri cell census,
+      # which no neighborhood card can plot.
+      n <- if (is.null(comp)) 0 else if ("total_cells_peri" %in% colnames(comp))
+             sum(is.finite(comp$total_cells_peri)) else nrow(comp)
+      span(style = "color: var(--islet-fg-muted); font-size: 13px; white-space: nowrap;",
+           paste0(formatC(n, big.mark = ","), " objects"))
     })
 
-    # ---- Card A: excluded-outlier table ----
-    # Mirrors the Plot tab's plot_outlier_info pattern: yellow warning banner
-    # with header counts, body explanation, and a scrollable table. Three
-    # display states — table, no-outliers note, or filter-OFF flagged note.
-    output$infiltration_outlier_info <- renderUI({
-      if (!isTRUE(input$infiltration_show_outlier_table)) return(NULL)
-      tbl <- infiltration_outliers()
-      filter_on <- isTRUE(remove_outliers())
-
-      if (is.null(tbl) || nrow(tbl) == 0) {
-        return(tags$div(
-          style = "margin-top: 10px; padding: 8px 10px; background-color: #e8f4fd; border: 1px solid #b8daff; border-radius: 5px; color: #004085; font-size: 12px;",
-          "No outliers detected for the current phenotype."
-        ))
-      }
-
-      header <- if (filter_on) {
-        sprintf("⚠️ %d Outlier%s Excluded (Tukey 1.5×IQR per donor status, zero-aware)",
-                nrow(tbl), ifelse(nrow(tbl) > 1, "s", ""))
-      } else {
-        sprintf("ⓘ %d Outlier%s Flagged (global filter OFF — still in summary)",
-                nrow(tbl), ifelse(nrow(tbl) > 1, "s", ""))
-      }
-      body_text <- if (filter_on) {
-        "The following islets were excluded from the donor-level enrichment summary because their value fell beyond the Tukey fences (Q1 − 1.5·IQR, Q3 + 1.5·IQR) of the non-zero distribution for their donor status:"
-      } else {
-        "These points would be excluded if the global outlier filter were turned on; they currently contribute to the donor-level summary:"
-      }
-
-      tags$div(
-        style = "margin-top: 10px; padding: 10px; background-color: #fff3cd; border: 1px solid #ffc107; border-radius: 5px; color: #000000;",
-        tags$h6(style = "margin-top: 0; color: #000000;", header),
-        tags$p(style = "color: #000000; font-size: 12px; margin-bottom: 10px;", body_text),
-        tags$div(style = "max-height: 220px; overflow-y: auto;",
-          renderTable(tbl, striped = TRUE, hover = TRUE, bordered = TRUE,
-                      spacing = "xs", width = "100%")
-        )
-      )
+    # Card C-Right "cellwise": the phenotype/marker pickers follow the group-by mode. The density view's single
+    # choice is grouped (option groups); the composition view's checkboxes are grouped with All | None for phenotypes
+    # (owner, 2026-10-27) and keep All | None as one list for markers.
+    dist_items <- reactive({
+      # Phenotype mode lists the immune phenotypes (owner, 2026-10-20: no endocrine or exocrine classes); marker
+      # mode every marker the data root flags (all 31 panel markers from v8).
+      if (identical(input$dist_mode %||% "phenotype", "marker")) cell_distance_markers()
+      else phenotype_partition_labels(phenotype_collapse(setdiff(cell_distance_phenotypes(), NON_IMMUNE_LABELS), macrophage_markers()))
     })
-
-    # ---- Card C: excluded-outlier table ----
-    output$distance_outlier_info <- renderUI({
-      if (!isTRUE(input$distance_show_outlier_table)) return(NULL)
-      tbl <- distance_outliers()
-      filter_on <- isTRUE(remove_outliers())
-
-      if (is.null(tbl) || nrow(tbl) == 0) {
-        return(tags$div(
-          style = "margin-top: 10px; padding: 8px 10px; background-color: #e8f4fd; border: 1px solid #b8daff; border-radius: 5px; color: #004085; font-size: 12px;",
-          "No outliers detected for the current distance metric."
-        ))
-      }
-
-      thr <- suppressWarnings(as.numeric(outlier_threshold()))
-      if (!is.finite(thr)) thr <- 3
-      header <- if (filter_on) {
-        sprintf("⚠️ %d Outlier%s Excluded (|z| > %g per donor status on log(1+distance))",
-                nrow(tbl), ifelse(nrow(tbl) > 1, "s", ""), thr)
-      } else {
-        sprintf("ⓘ %d Outlier%s Flagged (global filter OFF — still in box plot)",
-                nrow(tbl), ifelse(nrow(tbl) > 1, "s", ""))
-      }
-      body_text <- if (filter_on) {
-        sprintf("The following islets were excluded from the box plot because their robust |z| on log(1 + distance) exceeded %g within their donor status (both high- and low-side tails). They still render on the plot as faint grey × markers:", thr)
-      } else {
-        "These points would be excluded if the global outlier filter were turned on; they currently sit in the box plot's distribution:"
-      }
-
-      tags$div(
-        style = "margin-top: 10px; padding: 10px; background-color: #fff3cd; border: 1px solid #ffc107; border-radius: 5px; color: #000000;",
-        tags$h6(style = "margin-top: 0; color: #000000;", header),
-        tags$p(style = "color: #000000; font-size: 12px; margin-bottom: 10px;", body_text),
-        tags$div(style = "max-height: 220px; overflow-y: auto;",
-          renderTable(tbl, striped = TRUE, hover = TRUE, bordered = TRUE,
-                      spacing = "xs", width = "100%")
-        )
-      )
-    })
-
-    # ---- Populate dynamic phenotype dropdowns once data is available ----
-    # Replaces the previous hand-curated 7-immune-type lists. Choices are
-    # built from prepared()$comp columns (enrich_z_*, prop_*, peri_prop_*,
-    # min_dist_*) so every phenotype the pipeline computed metrics for is
-    # surfaced uniformly. Defaults pick a sensible immune phenotype when
-    # available (Macrophage), else first.
-    pick_default <- function(choices, prefer = c("Macrophage", "Immune", "T_cell", "CD8a_Tcell")) {
-      if (length(choices) == 0) return(character(0))
-      for (p in prefer) if (p %in% choices) return(p)
-      choices[[1]]
-    }
-
-    observe({
-      ch <- phenotype_choices()
-      if (length(ch) == 0) return()
-      # Card A-Left: enrichment z-score per phenotype
-      cur_a <- isolate(input$infiltration_phenotype)
-      sel_a <- if (!is.null(cur_a) && cur_a %in% ch) cur_a else pick_default(ch)
-      updateSelectInput(session, "infiltration_phenotype", choices = ch, selected = sel_a)
-      # Card A-Right: peri vs core proportion (only phenotypes with both prop_ + peri_prop_)
-      opts <- phenotype_options()
-      paired <- vapply(opts, function(o) !is.na(o$prop_core) && !is.na(o$peri_prop), logical(1))
-      ch_b <- ch[paired]
-      cur_b <- isolate(input$scatter_phenotype)
-      sel_b <- if (!is.null(cur_b) && cur_b %in% ch_b) cur_b else pick_default(ch_b)
-      updateSelectInput(session, "scatter_phenotype", choices = ch_b, selected = sel_b)
-      # Card C-Left: distance metric — "Immune (all)" plus min_dist_<phenotype>
-      dist_opts <- Filter(function(o) !is.na(o$min_dist), opts)
-      dist_ch <- c("Immune (all)" = "min_dist_immune_mean",
-                   stats::setNames(
-                     vapply(dist_opts, function(o) o$min_dist, character(1)),
-                     vapply(dist_opts, function(o) o$label, character(1))
-                   ))
-      cur_c <- isolate(input$distance_metric)
-      sel_c <- if (!is.null(cur_c) && cur_c %in% dist_ch) cur_c else "min_dist_immune_mean"
-      updateSelectInput(session, "distance_metric", choices = dist_ch, selected = sel_c)
-
-      # Card C-Right "kde" view: populate kde_immune_type from phenotype_options()
-      # (same universe as Card C-left). The "cellwise" view sets its own choices
-      # at UI-build time from cell_distance_phenotypes().
-      kde_df <- load_immune_kde_data()
-      if (!is.null(kde_df) && "phenotype" %in% colnames(kde_df)) {
-        present <- unique(as.character(kde_df$phenotype))
-        kopts <- Filter(function(o) o$safe %in% present, opts)
-        ch_kde <- c("Immune (all)" = "all",
-                    stats::setNames(
-                      vapply(kopts, function(o) o$safe,  character(1)),
-                      vapply(kopts, function(o) o$label, character(1))
-                    ))
-        cur_k <- isolate(input$kde_immune_type)
-        sel_k <- if (!is.null(cur_k) && cur_k %in% ch_kde) cur_k else "all"
-        updateSelectInput(session, "kde_immune_type", choices = ch_kde, selected = sel_k)
-      }
-    })
-
-    # Card C-Right "cellwise": repopulate the phenotype/marker pickers when the
-    # group-by mode flips. Depends on input$dist_mode so it fires post-mount.
-    observeEvent(list(input$dist_view, input$dist_mode), {
-      if (!identical(input$dist_view %||% "kde", "cellwise")) return()
+    observeEvent(list(input$dist_mode, macrophage_markers()), {
       mode <- input$dist_mode %||% "phenotype"
-      items <- if (identical(mode, "marker")) cell_distance_markers() else cell_distance_phenotypes()
-      ch <- c("All cells" = "__all__", stats::setNames(items, items))
+      items <- dist_items()
+      ch <- if (identical(mode, "marker")) c("All cells" = "__all__", stats::setNames(items, items))
+            else c(list("All cells" = "__all__"), phenotype_grouped_choices(items))
       cur_g <- isolate(input$dist_group)
-      sel_g <- if (!is.null(cur_g) && cur_g %in% ch) cur_g else "__all__"
+      sel_g <- if (!is.null(cur_g) && cur_g %in% c("__all__", items)) cur_g
+               else if (!is.null(cur_g) && is_macrophage_label(cur_g) && any(is_macrophage_label(items)))
+                 items[is_macrophage_label(items)][1]
+               else "__all__"
       updateSelectInput(session, "dist_group", choices = ch, selected = sel_g)
-      def <- if (identical(mode, "marker"))
-               intersect(c("INS", "GCG", "CD3e", "CD8a", "CD68", "CD31"), items)
-             else
-               intersect(c("Beta cell", "Alpha cell", "Acinar", "Ductal",
-                           "Macrophage", "CD8a Tcell", "APCs"), items)
-      cur_c <- isolate(input$dist_comp_items)
-      sel_c <- if (!is.null(cur_c) && length(cur_c) > 0 && all(cur_c %in% items)) cur_c else def
-      updateCheckboxGroupInput(session, "dist_comp_items", choices = items, selected = sel_c)
     }, ignoreNULL = FALSE)
-
-    # ---- Inline marker-rule hints under the four phenotype selectors ----
-    # Each looks up the selected phenotype's label via phenotype_options() and
-    # renders phenotype_hint_ui(). "Immune (all)" aggregates have no single
-    # rule — we display a description instead.
-    .lookup_pheno_label <- function(safe_or_metric) {
-      if (is.null(safe_or_metric) || !nzchar(safe_or_metric)) return(NULL)
-      if (safe_or_metric == "min_dist_immune_mean" || safe_or_metric == "all") {
-        return("Immune (all)")
+    output$dist_comp_items_ui <- renderUI({
+      mode <- input$dist_mode %||% "phenotype"
+      items <- dist_items()
+      def <- if (identical(mode, "marker")) intersect(c("INS", "GCG", "CD3e", "CD8a", "CD68", "CD31"), items) else items
+      cur_c <- isolate(input$dist_comp_items)
+      sel_c <- if (!is.null(cur_c) && length(cur_c) > 0) remap_macrophage_selection(cur_c, items) else def
+      if (!length(sel_c)) sel_c <- def
+      if (identical(mode, "marker")) {
+        return(div(class = "cd-marker-options",
+          div(style = "display: flex; align-items: center; gap: 6px;",
+            tags$label("Show", style = "margin: 0;"),
+            tags$span(class = "pheno-select-links",
+              actionLink(ns("dist_markers_all"), "All", style = "color: var(--islet-link);"),
+              tags$span(class = "pheno-select-sep", "|"),
+              actionLink(ns("dist_markers_none"), "None", style = "color: var(--islet-link);"))),
+          checkboxGroupInput(ns("dist_comp_items"), NULL, choices = items, selected = sel_c)))
       }
-      opts <- phenotype_options()
-      # Direct match by safe-name
-      for (o in opts) if (identical(o$safe, safe_or_metric)) return(o$label)
-      # Match by min_dist column
-      for (o in opts) if (identical(o$min_dist, safe_or_metric)) return(o$label)
-      # Fallback: assume it's already a label
-      safe_or_metric
-    }
-    .hint_for <- function(label, inline_id) {
-      if (is.null(label)) return(NULL)
-      if (identical(label, "Immune (all)")) {
-        return(shiny::tags$div(
-          style = "margin-top: -6px; margin-bottom: 8px; padding: 6px 10px; background-color: #f7f9fc; border-left: 3px solid #4477AA; border-radius: 3px; font-size: 13px; color: #333; line-height: 1.4;",
-          shiny::tags$strong(style = "color:#4477AA;", "Markers: "),
-          shiny::tags$em("Aggregate of all immune phenotypes (any of CD20, CD3e, CD68, CD163, CD8a, CD4, HLADR positive)."),
-          shiny::tags$span(style = "color:#888;", " · "),
-          shiny::actionLink(inline_id, "see all rules →",
-                            style = "font-size: 12px; color: #4477AA;")
-        ))
-      }
-      phenotype_hint_ui(label, show_modal_link = inline_id)
-    }
-    output$infiltration_pheno_hint <- renderUI({
-      .hint_for(.lookup_pheno_label(input$infiltration_phenotype),
-                ns("show_phenotype_rules_inline_a"))
+      phenotype_group_checkboxes(ns("dist_comp_items"), items, selected = sel_c, label = "Show",
+                                 marker_input_id = if (root_has_marker_profile_labels()) ns("mac_markers_dist"),
+                                 markers = isolate(macrophage_markers()))
     })
-    output$scatter_pheno_hint <- renderUI({
-      .hint_for(.lookup_pheno_label(input$scatter_phenotype),
-                ns("show_phenotype_rules_inline_scatter"))
-    })
-    output$distance_pheno_hint <- renderUI({
-      .hint_for(.lookup_pheno_label(input$distance_metric),
-                ns("show_phenotype_rules_inline_dist"))
-    })
-    output$kde_pheno_hint <- renderUI({
-      .hint_for(.lookup_pheno_label(input$kde_immune_type),
-                ns("show_phenotype_rules_inline_kde"))
-    })
+    observeEvent(input$dist_markers_all, updateCheckboxGroupInput(session, "dist_comp_items", selected = dist_items()))
+    observeEvent(input$dist_markers_none, updateCheckboxGroupInput(session, "dist_comp_items", selected = character(0)))
 
-    # ==== Card A-Left: Per-phenotype peri-zone enrichment z-score (donor-level) ====
-    # Card A data, extracted from the renderer so `dl_infiltration_csv` exports
-    # exactly what is plotted (same outlier flags, same donor aggregation)
-    # rather than re-deriving a parallel version that can drift.
-    infiltration_data <- reactive({
-      comp <- nbr_comp()
-      req(comp, "Donor Status" %in% colnames(comp), "Case ID" %in% colnames(comp))
-      opts <- phenotype_options()
-      sel_safe <- input$infiltration_phenotype
-      req(sel_safe)
-      itm <- Filter(function(o) o$safe == sel_safe, opts)
-      req(length(itm) > 0)
-      itm <- itm[[1]]
-      metric <- itm$enrich
-      req(metric %in% colnames(comp))
-      metric_label <- paste0("Peri Enrichment z-score — ", itm$label)
-
-      df <- data.frame(
-        value = comp[[metric]],
-        status = comp$`Donor Status`,
-        case_id = comp$`Case ID`,
-        islet_key = if ("islet_key" %in% colnames(comp)) comp$islet_key else NA_character_,
-        stringsAsFactors = FALSE
-      )
-      df <- df[is.finite(df$value), , drop = FALSE]
-      if (nrow(df) == 0) return(list(empty = "No data", label = metric_label, itm = itm))
-
-      # Outlier handling via shared helper. Tukey IQR (not the modified z) because
-      # enrichment z is already a standardised, roughly symmetric quantity.
-      #
-      # This previously passed `exclude_zeros = TRUE` on the belief that
-      # enrichment z-scores are zero-inflated. They are not: enrich_z is a Poisson
-      # z, (observed - expected) / sqrt(expected) (compute_neighborhood_metrics.py),
-      # so a phenotype absent from an islet's peri zone yields z = -sqrt(expected),
-      # a negative continuum — never exactly 0. Measured across all 5,214 islets,
-      # every enrich_z_* column contains zero exact zeros, so the flag was a no-op.
-      # (The real zero-inflation lives in peri_prop_*, which this card doesn't plot.)
-      df <- flag_outliers(df, value_col = "value", group_col = "status",
-                          method = "iqr", threshold = 1.5,
-                          enabled = isTRUE(remove_outliers()))
-      filter_summary <- summarize_outlier_filter(df)
-      df_full <- df
-
-      flagged <- df_full[isTRUE(attr(df_full, "outlier_enabled")) & df_full$is_outlier, , drop = FALSE]
-      if (!isTRUE(attr(df_full, "outlier_enabled"))) {
-        flagged <- df_full[df_full$is_outlier, , drop = FALSE]
-      }
-
-      if (isTRUE(remove_outliers())) {
-        df <- df[!df$is_outlier | is.na(df$is_outlier), , drop = FALSE]
-      }
-      if (nrow(df) == 0) {
-        return(list(empty = "No data after outlier removal", label = metric_label,
-                    itm = itm, islets = df_full, flagged = flagged))
-      }
-
-      # Aggregate to donor-level means
-      donor_df <- df %>%
-        dplyr::group_by(case_id, status) %>%
-        dplyr::summarise(value = mean(value, na.rm = TRUE), .groups = "drop")
-
-      status_order <- c("ND", "Aab+", "T1D")
-      donor_df$status <- factor(donor_df$status, levels = intersect(status_order, unique(donor_df$status)))
-
-      # Donor-level summary: mean +/- SEM per group
-      summary_df <- donor_df %>%
-        dplyr::group_by(status) %>%
-        dplyr::summarise(
-          mean_val = mean(value, na.rm = TRUE),
-          sd_val = sd(value, na.rm = TRUE),
-          n = dplyr::n(),
-          sem = sd(value, na.rm = TRUE) / sqrt(dplyr::n()),
-          .groups = "drop"
-        )
-
-      # Kruskal-Wallis on donor-level means (N=15)
-      kw_p <- tryCatch({
-        kt <- kruskal.test(value ~ status, data = donor_df)
-        kt$p.value
-      }, error = function(e) NA_real_)
-
-      list(itm = itm, label = metric_label, islets = df_full, kept = df,
-           flagged = flagged, donor_df = donor_df, summary_df = summary_df,
-           kw_p = kw_p, filter_summary = filter_summary)
-    })
-
-    output$infiltration_bars <- renderPlotly({
-      d <- infiltration_data()
-      req(d)
-
-      # Populate the per-card outlier table reactiveVal (consumed by the
-      # `infiltration_outlier_info` renderUI below).
-      if (!is.null(d$flagged) && nrow(d$flagged) > 0) {
-        infiltration_outliers(data.frame(
-          Phenotype          = d$itm$label,
-          Case_ID            = d$flagged$case_id,
-          Donor_Status       = d$flagged$status,
-          Value              = round(d$flagged$value, 3),
-          Fence_Distance_IQR = round(d$flagged$outlier_score, 2),
-          stringsAsFactors   = FALSE
-        ))
-      } else {
-        infiltration_outliers(NULL)
-      }
-      if (!is.null(d$empty)) return(plotly_islet_empty(d$empty))
-
-      itm <- d$itm; metric_label <- d$label
-      donor_df <- d$donor_df; summary_df <- d$summary_df
-      filter_summary <- d$filter_summary
+    # ==== Neighborhood row 1 (owner review, 2026-10-20): insulitis, insulitis by beta content, immune gradient ====
+    # They replaced Peri enrichment by status (one column of the composition card), Peri vs core proportion (immune
+    # cells almost never in the core, endocrine cells almost never in the band) and Distance to nearest cell (taken
+    # from the core's center, so it tracked object radius). Helpers: R/spatial_islet_immune.R. Every value is
+    # donor-level.
+    donor_points_bars <- function(d, y_title, title, filename, fmt = "%.3f", percent = FALSE) {
       dcols <- donor_colors_reactive()
-      p_label <- if (is.finite(d$kw_p))
-        paste0("KW p = ", formatC(d$kw_p, format = "g", digits = 3)) else ""
-
-      p <- plot_ly()
-      for (s in levels(summary_df$status)) {
-        row <- summary_df[summary_df$status == s, , drop = FALSE]
-        if (nrow(row) == 0) next
-        # Individual donor points
-        donor_pts <- donor_df[donor_df$status == s, , drop = FALSE]
-        p <- p %>% add_trace(
-          x = s, y = donor_pts$value,
-          type = "scatter", mode = "markers",
-          marker = list(size = 8, opacity = 0.6, color = dcols[s]),
-          name = s, showlegend = FALSE,
-          hoverinfo = "text",
-          text = paste0("Donor ", donor_pts$case_id, ": ", round(donor_pts$value, 4))
-        )
-        # Bar with SEM error bars
-        p <- p %>% add_trace(
-          x = s, y = row$mean_val,
-          type = "bar",
-          marker = list(color = paste0(dcols[s], "66"),
-                        line = list(color = dcols[s], width = 1.5)),
-          error_y = list(type = "data", array = row$sem, visible = TRUE,
-                         color = dcols[s], thickness = 1.5, width = 6),
-          name = s, showlegend = FALSE,
-          hoverinfo = "text",
-          text = paste0(s, "<br>Mean: ", round(row$mean_val, 4),
-                       "<br>SEM: ", round(row$sem, 4),
-                       "<br>N donors: ", row$n)
-        )
-      }
-      excl_text <- if (filter_summary$enabled && filter_summary$n_excluded > 0) {
-        sprintf(" | %d excluded (%s)", filter_summary$n_excluded, filter_summary$label)
-      } else if (!filter_summary$enabled) {
-        " | outlier filter OFF"
-      } else {
-        ""
-      }
       fonts <- plotly_islet_fonts()
+      kw <- donor_kw_p(d$value, d$status)
+      p <- plot_ly()
+      for (s in levels(d$status)) {
+        g <- d[d$status == s, , drop = FALSE]
+        if (!nrow(g)) next
+        m <- mean(g$value); se <- if (nrow(g) > 1) stats::sd(g$value) / sqrt(nrow(g)) else 0
+        p <- p %>%
+          add_trace(x = s, y = m, type = "bar", showlegend = FALSE,
+                    marker = list(color = paste0(dcols[s], "66"), line = list(color = dcols[s], width = 1.5)),
+                    error_y = list(type = "data", array = se, color = dcols[s], thickness = 1.5, width = 6),
+                    hovertext = sprintf(paste0("%s<br>Mean: ", fmt, "<br>SEM: ", fmt, "<br>N donors: %d"),
+                                        s, m, se, nrow(g)), hoverinfo = "text") %>%
+          add_trace(x = s, y = g$value, type = "scatter", mode = "markers", showlegend = FALSE,
+                    marker = list(size = 9, opacity = 0.8, color = dcols[s]),
+                    hovertext = paste0("Donor ", g$case_id, ": ", sprintf(fmt, g$value), g$detail),
+                    hoverinfo = "text")
+      }
       p %>% layout(
-        font = fonts$global,
-        title = list(text = paste0(metric_label,
-                                   "<br><sup>Donor-level means \u00b1 SEM (N=donors) | ", p_label, excl_text, "</sup>"),
+        font = fonts$global, barmode = "overlay", showlegend = FALSE, margin = list(t = 110),
+        title = list(text = paste0(title, "<br><sup>Donor means ± SEM; points are donors",
+                                   if (is.finite(kw)) sprintf("<br>Kruskal-Wallis p = %.3g", kw) else "", "</sup>"),
                      font = fonts$title),
-        xaxis = list(title = list(text = "", font = fonts$axis_title),
-                     tickfont = fonts$axis_tick,
-                     categoryorder = "array",
-                     categoryarray = c("ND", "Aab+", "T1D")),
-        yaxis = list(title = list(text = metric_label, font = fonts$axis_title),
-                     tickfont = fonts$axis_tick),
-        barmode = "overlay",
-        showlegend = FALSE
-      ) %>%
-        plotly_islet_config(paste0("spatial_infiltration_", itm$safe))
+        xaxis = list(title = list(text = ""), tickfont = fonts$axis_tick, categoryorder = "array",
+                     categoryarray = STATUS_ORDER),
+        yaxis = list(title = list(text = y_title, font = fonts$axis_title), tickfont = fonts$axis_tick,
+                     tickformat = if (percent) ".0%" else NULL, rangemode = "tozero")
+      ) %>% plotly_islet_config(filename)
+    }
+
+    insulitis_data <- reactive({
+      d <- insulitis_prevalence(nbr_comp(), input$insulitis_threshold %||% 15)
+      req(d, nrow(d) > 0)
+      d$detail <- paste0(" (", d$insulitic, " of ", d$objects, " objects)")
+      d
     })
 
-    # Card A CSV: the per-islet values behind the bars, carrying the outlier
-    # flags, plus the donor-level means the bars actually plot.
-    output$dl_infiltration_csv <- downloadHandler(
-      filename = function() paste0("spatial_infiltration_",
-                                   format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
+    output$insulitis_bars <- renderPlotly({
+      d <- insulitis_data()
+      thr <- input$insulitis_threshold %||% 15
+      donor_points_bars(d, paste0("Proportion of objects with ≥", thr, " immune cells"),
+                        "Insulitis prevalence", "spatial_insulitis_prevalence", fmt = "%.3f", percent = TRUE)
+    })
+
+    output$dl_insulitis_csv <- downloadHandler(
+      filename = function() paste0("spatial_insulitis_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
       content = function(file) {
-        d <- tryCatch(infiltration_data(), error = function(e) NULL)
-        out <- NULL
-        if (!is.null(d) && !is.null(d$islets)) {
-          isl <- d$islets
-          out <- data.frame(
-            level        = "islet",
-            phenotype    = d$itm$label,
-            case_id      = isl$case_id,
-            donor_status = isl$status,
-            islet_key    = isl$islet_key,
-            enrich_z     = isl$value,
-            is_outlier   = isl$is_outlier,
-            fence_dist_iqr = isl$outlier_score,
-            stringsAsFactors = FALSE)
-          if (!is.null(d$donor_df) && nrow(d$donor_df) > 0) {
-            out <- rbind(out, data.frame(
-              level        = "donor_mean",
-              phenotype    = d$itm$label,
-              case_id      = d$donor_df$case_id,
-              donor_status = as.character(d$donor_df$status),
-              islet_key    = NA_character_,
-              enrich_z     = d$donor_df$value,
-              is_outlier   = NA,
-              fence_dist_iqr = NA_real_,
-              stringsAsFactors = FALSE))
-          }
-        }
-        fs <- if (is.null(d)) NULL else d$filter_summary
+        d <- tryCatch(insulitis_data(), error = function(e) NULL)
+        out <- if (is.null(d)) NULL else
+          data.frame(case_id = d$case_id, donor_status = as.character(d$status), objects = d$objects,
+                     insulitic_objects = d$insulitic, proportion = d$value, stringsAsFactors = FALSE)
         write_islet_csv(file, out, islet_csv_header(
-          "Spatial Card A — peri-islet enrichment by donor status",
-          paste("Phenotype:", if (is.null(d)) "(none)" else d$itm$label),
+          "Spatial — insulitis prevalence per donor",
+          paste("Insulitic object: at least", input$insulitis_threshold %||% 15,
+                "immune cells (every immune label) in the core and the 20 um band"),
           paste("Donor groups:", paste(input$groups %||% "(all)", collapse = ", ")),
-          paste("Min cells per islet (core+peri):", input$nbr_min_cells %||% 1),
-          paste("Outlier rule:", if (is.null(fs)) "n/a"
-                                 else if (isTRUE(fs$enabled))
-                                   paste0(fs$label, "; ", fs$n_excluded, " of ", fs$n_total, " excluded")
-                                 else "OFF"),
-          paste("Kruskal-Wallis p (donor-level means):",
-                if (is.null(d) || !is.finite(d$kw_p)) "N/A"
-                else formatC(d$kw_p, format = "g", digits = 4)),
-          "Rows: level=islet are the per-islet values (is_outlier marks the ghost x markers); level=donor_mean are the values the bars aggregate."
-        ))
+          paste("Endocrine objects:", paste(sort(unique(as.character(prepared()$comp$object_class %||% "Islet"))), collapse = ", ")),
+          paste("Kruskal-Wallis p (donor proportions):",
+                if (is.null(d)) "N/A" else formatC(donor_kw_p(d$value, d$status), format = "g", digits = 4))))
       }
     )
 
-    # ==== Card A-Right: Peri vs Core Proportion Scatter ====
-    output$infiltration_scatter <- renderPlotly({
-      comp <- nbr_comp()
-      req(comp, "Donor Status" %in% colnames(comp))
-
-      opts <- phenotype_options()
-      sel_safe <- input$scatter_phenotype
-      req(sel_safe)
-      itm <- Filter(function(o) o$safe == sel_safe, opts)
-      req(length(itm) > 0)
-      itm <- itm[[1]]
-      cols <- list(peri = itm$peri_prop, core = itm$prop_core,
-                   label = paste0(itm$label, " Proportion"))
-      req(!is.na(cols$peri), !is.na(cols$core))
-      req(cols$peri %in% colnames(comp), cols$core %in% colnames(comp))
-
-      use_sqrt <- isTRUE(input$scatter_sqrt)
-
-      df <- data.frame(
-        peri = comp[[cols$peri]],
-        core = comp[[cols$core]],
-        status = comp$`Donor Status`,
-        islet_key = if ("islet_key" %in% colnames(comp)) comp$islet_key else "",
-        stringsAsFactors = FALSE
-      )
-      df <- df[is.finite(df$peri) & is.finite(df$core), , drop = FALSE]
-      if (nrow(df) == 0) return(plotly_islet_empty("No data"))
-
-      # Apply sqrt transform if requested
-      if (use_sqrt) {
-        df$peri_plot <- sqrt(df$peri)
-        df$core_plot <- sqrt(df$core)
-      } else {
-        df$peri_plot <- df$peri
-        df$core_plot <- df$core
-      }
-
-      status_order <- c("ND", "Aab+", "T1D")
-      df$status <- factor(df$status, levels = intersect(status_order, unique(df$status)))
-      dcols <- donor_colors_reactive()
-
-      max_val <- max(c(df$peri_plot, df$core_plot), na.rm = TRUE) * 1.05
-
-      pt_sz <- input$nbr_pt_size %||% 5
-      pt_al <- 1 - (input$nbr_pt_alpha %||% 0.6)
-
-      p <- plot_ly()
-      for (s in levels(df$status)) {
-        sub <- df[df$status == s, , drop = FALSE]
-        if (nrow(sub) == 0) next
-        p <- p %>% add_trace(
-          data = sub, x = ~peri_plot, y = ~core_plot,
-          text = ~paste0(islet_key, "<br>Status: ", status,
-                        "<br>Peri: ", round(peri, 4),
-                        "<br>Core: ", round(core, 4)),
-          hoverinfo = "text", name = s,
-          type = "scatter", mode = "markers",
-          marker = list(size = pt_sz, opacity = pt_al, color = dcols[s])
-        )
-      }
-
-      # Optional linear trend lines per status group
-      if (isTRUE(input$scatter_trend)) {
-        for (s in levels(df$status)) {
-          sub <- df[df$status == s, , drop = FALSE]
-          if (nrow(sub) < 3) next
-          fit <- lm(core_plot ~ peri_plot, data = sub)
-          pred_x <- seq(min(sub$peri_plot, na.rm = TRUE),
-                        max(sub$peri_plot, na.rm = TRUE), length.out = 50)
-          pred_y <- predict(fit, newdata = data.frame(peri_plot = pred_x))
-          p <- p %>% add_trace(
-            x = pred_x, y = pred_y,
-            type = "scatter", mode = "lines",
-            line = list(color = dcols[s], width = 2),
-            name = paste0(s, " trend"),
-            showlegend = FALSE,
-            hoverinfo = "none"
-          )
-        }
-      }
-
-      # Axis labels
-      scale_note <- if (use_sqrt) "\u221a" else ""
-      x_title <- paste0(scale_note, cols$label, " (Peri)")
-      y_title <- paste0(scale_note, cols$label, " (Core)")
-
-      # Diagonal y=x reference
-      fonts <- plotly_islet_fonts()
-      p %>% add_trace(
-        x = c(0, max_val), y = c(0, max_val),
-        type = "scatter", mode = "lines",
-        line = list(dash = "dash", color = "#999", width = 1),
-        showlegend = FALSE, hoverinfo = "none"
-      ) %>% layout(
-        font = fonts$global,
-        title = list(text = paste0("Peri vs Core: ", cols$label), font = fonts$title),
-        xaxis = list(title = list(text = x_title, font = fonts$axis_title),
-                     tickfont = fonts$axis_tick, range = c(0, max_val)),
-        yaxis = list(title = list(text = y_title, font = fonts$axis_title),
-                     tickfont = fonts$axis_tick, range = c(0, max_val)),
-        legend = list(title = list(text = "Status", font = fonts$legend_title),
-                      font = fonts$legend_text)
-      ) %>%
-        plotly_islet_config(paste0("spatial_infiltration_scatter_", itm$safe))
+    beta_immune_data <- reactive({
+      d <- immune_by_beta_content(nbr_comp(), input$beta_cut %||% 0.1)
+      req(d, nrow(d) > 0)
+      d
     })
+
+    # One line per donor joining its two kinds of object; donors with only one kind are a single point.
+    output$beta_immune <- renderPlotly({
+      d <- beta_immune_data()
+      dcols <- donor_colors_reactive()
+      fonts <- plotly_islet_fonts()
+      kinds <- levels(d$kind)
+      p <- plot_ly()
+      shown <- character(0)
+      for (id in unique(d$case_id)) {
+        g <- d[d$case_id == id, , drop = FALSE]
+        g <- g[order(g$kind), , drop = FALSE]
+        s <- as.character(g$status[1])
+        p <- p %>% add_trace(x = as.character(g$kind), y = g$value, type = "scatter",
+                             mode = if (nrow(g) > 1) "lines+markers" else "markers",
+                             line = list(color = dcols[s], width = 1.5),
+                             marker = list(color = dcols[s], size = 8, opacity = 0.85),
+                             name = s, legendgroup = s, showlegend = !(s %in% shown),
+                             hovertext = sprintf("Donor %s (%s)<br>%s: %.3f over %d objects", id, s,
+                                                 as.character(g$kind), g$value, g$objects),
+                             hoverinfo = "text")
+        shown <- union(shown, s)
+      }
+      both <- table(d$case_id)
+      p %>% layout(
+        font = fonts$global, margin = list(t = 110, b = 100),
+        title = list(text = paste0("Immune cells and beta-cell content<br><sup>Mean band immune proportion per donor<br>",
+                                   sum(both == 2), " donors have both kinds of object</sup>"),
+                     font = fonts$title),
+        # The two group names on two lines each, upright (they are long enough to be drawn at an angle otherwise).
+        xaxis = list(title = list(text = ""), tickfont = fonts$axis_tick, categoryorder = "array",
+                     categoryarray = kinds, tickvals = kinds, ticktext = sub(" Islets$", "<br>Islets", kinds),
+                     tickangle = 0),
+        yaxis = list(title = list(text = "Immune proportion of the 20 µm band", font = fonts$axis_title),
+                     tickfont = fonts$axis_tick, rangemode = "tozero"),
+        legend = list(title = list(text = "Status", font = fonts$legend_title, side = "top"),
+                      orientation = "h", x = 0.5, xanchor = "center", y = -0.25, yanchor = "top",
+                      font = fonts$legend_text)
+      ) %>% plotly_islet_config("spatial_immune_by_beta_content")
+    })
+
+    output$dl_beta_immune_csv <- downloadHandler(
+      filename = function() paste0("spatial_immune_by_beta_content_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
+      content = function(file) {
+        d <- tryCatch(beta_immune_data(), error = function(e) NULL)
+        out <- if (is.null(d)) NULL else
+          data.frame(case_id = d$case_id, donor_status = as.character(d$status), object_kind = as.character(d$kind),
+                     objects = d$objects, mean_band_immune_proportion = d$value, stringsAsFactors = FALSE)
+        write_islet_csv(file, out, islet_csv_header(
+          "Spatial — band immune proportion by beta-cell content, per donor",
+          paste0("Insulin-deficient Islets: beta cells under ", 100 * (input$beta_cut %||% 0.1),
+                 "% of the core's Endocrine Beta, Alpha, Delta and CHGA⁺ hormone-negative cells"),
+          paste("Donor groups:", paste(input$groups %||% "(all)", collapse = ", ")),
+          paste("Endocrine objects:", paste(sort(unique(as.character(prepared()$comp$object_class %||% "Islet"))), collapse = ", "))))
+      }
+    )
+
+    GRADIENT_MIN_CELLS <- 20
+    # The immune phenotypes in their groups (owner, 2026-10-27), each group's aggregate first where it has two or
+    # more phenotypes. Unresolved lineage/subtype cells are in the Unclassified family. The macrophages are one label on the
+    # frozen root and Gal3-positive/negative profiles on typed roots.
+    # The macrophages merged for the checked markers (owner, 2026-10-27).
+    gradient_phenotypes <- reactive({
+      root <- root_phenotype_labels()
+      listed <- c("CD8a Tcell", "CD4 Tcell", "B cell",
+                  unique(macrophage_collapse(if (length(root)) grep(MACROPHAGE_LABEL_PATTERN, root, value = TRUE) else character(0),
+                                             macrophage_markers())))
+      if (!any(is_macrophage_label(listed))) listed <- c(listed, "Macrophage")
+      if (root_cd45_is_rule_label()) listed <- c(listed, CD45_RULE_LABEL)     # the CD45 rule's class (v16)
+      listed <- c(listed, intersect(unclassified_collapse(root), unname(UNCLASSIFIED_KEYS)))
+      listed <- phenotype_partition_labels(listed)
+      c(phenotype_aggregates_for(listed), listed)
+    })
+    gradient_choices <- reactive(c(list("All immune cells" = "all"), phenotype_grouped_choices(gradient_phenotypes())))
+    gradient_labels <- reactive(c("all" = "All immune cells",
+                                  stats::setNames(phenotype_text(gradient_phenotypes()), gradient_phenotypes())))
+    observeEvent(gradient_choices(), {
+      cur <- isolate(input$gradient_phenotype) %||% "all"
+      vals <- unlist(gradient_choices(), use.names = FALSE)
+      sel <- if (cur %in% vals) cur
+             else if (is_macrophage_label(cur) && any(is_macrophage_label(vals))) vals[is_macrophage_label(vals)][1]
+             else "all"
+      updateSelectInput(session, "gradient_phenotype", choices = gradient_choices(), selected = sel)
+    }, ignoreInit = TRUE)
+    gradient_data <- reactive({
+      choice <- input$gradient_phenotype %||% "all"
+      if (!(choice %in% unlist(gradient_choices(), use.names = FALSE))) choice <- "all"
+      labels <- if (identical(choice, "all")) IMMUNE_LABELS else phenotype_members(choice)
+      g <- immune_gradient(donor_distance_profile(), labels)
+      req(g, nrow(g) > 0)
+      g <- g[as.character(g$status) %in% (input$groups %||% STATUS_ORDER), , drop = FALSE]
+      req(nrow(g) > 0)
+      g$status <- droplevels(g$status)
+      g
+    })
+
+    output$immune_gradient <- renderPlotly({
+      g <- gradient_data()
+      label <- unname(gradient_labels()[input$gradient_phenotype %||% "all"])
+      dcols <- donor_colors_reactive()
+      fonts <- plotly_islet_fonts()
+      p <- plot_ly()
+      for (s in levels(g$status)) {
+        d <- g[g$status == s, , drop = FALSE]
+        q <- do.call(rbind, lapply(split(d$value, d$bin, drop = TRUE), function(v)
+          data.frame(med = stats::median(v), lo = stats::quantile(v, 0.25, names = FALSE),
+                     hi = stats::quantile(v, 0.75, names = FALSE), n = length(v))))
+        q$bin <- rownames(q)
+        p <- p %>% add_trace(x = q$bin, y = q$med, type = "scatter", mode = "lines+markers", name = s,
+                             line = list(color = dcols[s], width = 2.5), marker = list(color = dcols[s], size = 8),
+                             error_y = list(type = "data", symmetric = FALSE, array = q$hi - q$med,
+                                            arrayminus = q$med - q$lo, color = dcols[s], thickness = 1),
+                             hovertext = sprintf("%s, %s µm<br>Median %.2f× own tissue (IQR %.2f-%.2f), %d donors",
+                                                 s, q$bin, q$med, q$lo, q$hi, q$n), hoverinfo = "text")
+      }
+      # The donor chosen above the Data controls, drawn over the status medians. A point
+      # resting on fewer than GRADIENT_MIN_CELLS of the chosen cells is faded: one donor's B or CD4 T cells in a bin
+      # are often a handful.
+      sel <- selected_donor()
+      dd <- if (is.null(sel)) g[0, ] else g[g$case_id == as.character(as.integer(sel)), , drop = FALSE]
+      if (nrow(dd)) {
+        dd <- dd[order(dd$bin), , drop = FALSE]
+        s <- as.character(dd$status[1])
+        p <- p %>% add_trace(x = as.character(dd$bin), y = dd$value, type = "scatter", mode = "lines+markers",
+                             name = paste0("Donor ", dd$case_id[1], " (", s, ")"),
+                             line = list(color = islet_ink(), width = 2, dash = "dot"),
+                             marker = list(color = dcols[s], size = 11, line = list(color = islet_ink(), width = 1.5),
+                                           opacity = ifelse(dd$count >= GRADIENT_MIN_CELLS, 1, 0.3)),
+                             hovertext = sprintf("Donor %s (%s), %s \u00b5m<br>%.2f\u00d7 own tissue<br>%d of %s cells%s",
+                                                 dd$case_id, s, as.character(dd$bin), dd$value, as.integer(dd$count),
+                                                 format(dd$cells, big.mark = ","),
+                                                 ifelse(dd$count >= GRADIENT_MIN_CELLS, "",
+                                                        paste0(" (under ", GRADIENT_MIN_CELLS, ": faded)"))),
+                             hoverinfo = "text")
+      }
+      p %>% add_trace(x = DISTANCE_BIN_LABELS, y = rep(1, length(DISTANCE_BIN_LABELS)), type = "scatter",
+                      mode = "lines", line = list(color = islet_ink(), dash = "dash", width = 1),
+                      showlegend = FALSE, hoverinfo = "none") %>%
+        layout(
+          font = fonts$global, margin = list(t = 110),
+          title = list(text = paste0(label, " around endocrine objects<br><sup>Proportion at each distance ÷ the ",
+                                     "donor's own tissue proportion<br>Median and IQR of donors</sup>"),
+                       font = fonts$title),
+          xaxis = list(title = list(text = "Distance from the object's border (µm)", font = fonts$axis_title),
+                       tickfont = fonts$axis_tick, tickangle = -45, categoryorder = "array",
+                       categoryarray = DISTANCE_BIN_LABELS),
+          yaxis = list(title = list(text = "× own tissue proportion", font = fonts$axis_title),
+                       tickfont = fonts$axis_tick, rangemode = "tozero"),
+          # Below the plot: the donor's entry is long, and a side legend would narrow this card's plot.
+          legend = list(orientation = "h", x = 0.5, xanchor = "center", y = -0.42, yanchor = "top",
+                        font = fonts$legend_text)
+        ) %>% plotly_islet_config("spatial_immune_gradient")
+    })
+
+    output$dl_gradient_csv <- downloadHandler(
+      filename = function() paste0("spatial_immune_gradient_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
+      content = function(file) {
+        g <- tryCatch(gradient_data(), error = function(e) NULL)
+        out <- if (is.null(g)) NULL else
+          data.frame(case_id = g$case_id, donor_status = as.character(g$status), distance_bin_um = as.character(g$bin),
+                     cells = g$cells, chosen_cells = g$count, proportion = g$share, donor_tissue_proportion = g$tissue_share,
+                     ratio_to_own_tissue = g$value, stringsAsFactors = FALSE)
+        write_islet_csv(file, out, islet_csv_header(
+          "Spatial — cell distribution around endocrine objects, per donor",
+          paste("Cells:", unname(gradient_labels()[input$gradient_phenotype %||% "all"])),
+          "Distance: from the nearest endocrine object's border (negative = inside, binned as Core)",
+          "Own tissue: the donor's cells outside every endocrine object and its 20 um band",
+          paste("Donor groups:", paste(input$groups %||% "(all)", collapse = ", "))))
+      }
+    )
 
     # ==== Card B-Left: Enrichment/Proportion Grouped Bar Chart ====
     output$enrichment_bars <- renderPlotly({
       es <- enrich_summary()
-      req(es)
+      dv <- enrich_donor_values()
+      req(es, dv)
 
       status_order <- c("ND", "Aab+", "T1D")
       es$donor_status <- factor(es$donor_status, levels = intersect(status_order, unique(es$donor_status)))
@@ -1678,24 +1788,23 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
       error_label <- if (stat_mode == "Median") "IQR" else "SEM"
 
       # Axis label and title depend on region
-      if (region == "peri") {
-        y_label <- "Enrichment z-score"
-        title_prefix <- paste0(stat_mode, " Enrichment z-score")
-      } else if (region == "core") {
-        y_label <- "Proportion (core)"
-        title_prefix <- paste0(stat_mode, " Core Proportion")
-      } else {
-        y_label <- "Proportion (peri-islet)"
-        title_prefix <- paste0(stat_mode, " Peri-islet Proportion")
-      }
+      y_label <- enrich_measure_label()
+      title_prefix <- paste(stat_mode, y_label)
+      axis_mode <- input$enrich_axis_range %||% "bulk"
+      if (!islet_valid_scalar_choice(axis_mode, c("bulk", "all"), "enrich_axis_range_invalid")) axis_mode <- "bulk"
+      axis <- enrichment_axis_limits(dv$value, c(es$z_summary, es$z_lo, es$z_hi), axis_mode)
+      cell_order <- unique(es$cell_type)
+      statuses <- levels(es$donor_status)
+      status_offset <- function(s) (match(s, statuses) - (length(statuses) + 1) / 2) * 0.8 / length(statuses)
 
       p <- plot_ly()
-      for (s in levels(es$donor_status)) {
+      for (s in statuses) {
         sub <- es[es$donor_status == s, , drop = FALSE]
         if (nrow(sub) == 0) next
         p <- p %>% add_trace(
-          x = sub$cell_type, y = sub$z_summary, name = s,
-          type = "bar",
+          x = match(sub$cell_type, cell_order) - 1 + status_offset(s), y = sub$z_summary, name = s,
+          legendgroup = paste0("status-", s),
+          type = "bar", width = 0.8 / length(statuses) * 0.92, text = phenotype_text(sub$cell_type),
           marker = list(color = dcols[s]),
           error_y = list(
             type = "data",
@@ -1704,8 +1813,42 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
             arrayminus = sub$z_summary - sub$z_lo,
             color = "#666", thickness = 1
           ),
-          hovertemplate = paste0("%{x}<br>", s, "<br>", y_label, " = %{y:.3f}<extra></extra>")
+          hovertemplate = paste0("%{text}<br>", s, "<br>", y_label, " = %{y:.3f}<extra></extra>")
         )
+      }
+
+      # Show each donor mean as a point, as in the Plot tab. Donors outside a fitted display
+      # range remain in the summaries and heatmap, and appear as triangles at the edge.
+      off_scale <- 0L
+      for (s in statuses) {
+        d <- dv[dv$donor_status == s, , drop = FALSE]
+        if (!nrow(d)) next
+        # Spread each status's donors within its grouped bar without changing their values.
+        within <- ave(seq_len(nrow(d)), d$cell_type, FUN = seq_along)
+        count <- ave(seq_len(nrow(d)), d$cell_type, FUN = length)
+        jitter <- ifelse(count > 1, 0.14 * ((within - 1) / pmax(count - 1, 1) - 0.5), 0)
+        x <- match(d$cell_type, cell_order) - 1 + status_offset(s) + jitter
+        direction <- if (is.null(axis)) rep("within", nrow(d)) else
+          ifelse(d$value > axis$upper, "above", ifelse(d$value < axis$lower, "below", "within"))
+        for (part in c("within", "above", "below")) {
+          i <- which(direction == part)
+          if (!length(i)) next
+          clipped <- part != "within"
+          off_scale <- off_scale + if (clipped) length(i) else 0L
+          y <- if (part == "above") rep(axis$upper, length(i)) else if (part == "below")
+            rep(axis$lower, length(i)) else d$value[i]
+          symbol <- switch(part, within = "circle", above = "triangle-up-open", below = "triangle-down-open")
+          color <- if (clipped) islet_ink() else "#FFFFFF"
+          text <- paste0(phenotype_text(d$cell_type[i]), "<br>Donor ", d$case_id[i], " (", s, ")<br>",
+                         y_label, " = ", signif(d$value[i], 6),
+                         if (clipped) "<br>Outside the displayed axis range" else "")
+          p <- p %>% add_trace(
+            x = x[i], y = y, type = "scatter", mode = "markers", showlegend = FALSE,
+            legendgroup = paste0("status-", s),
+            marker = list(symbol = symbol, size = if (clipped) 11 else 7, color = color,
+                          line = list(color = if (clipped) color else "#222222", width = if (clipped) 1.5 else 1)),
+            text = text, hoverinfo = "text")
+        }
       }
 
       # Reference line at 0 for enrichment z-scores only
@@ -1717,489 +1860,257 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
       fonts <- plotly_islet_fonts()
       p %>% layout(
         font = fonts$global,
-        barmode = "group",
-        title = list(text = paste0(title_prefix, "<br><sup>Donor-level means, ", error_label, " (N=donors)</sup>"),
+        barmode = "overlay",
+        title = list(text = paste0(title_prefix, "<br><sup>Donor-level means, ", error_label, " (N=donors)",
+                                  if (off_scale) paste0("; ", off_scale, " donor values off scale") else "", "</sup>"),
                      font = fonts$title),
-        xaxis = list(title = list(text = "", font = fonts$axis_title),
-                     tickfont = fonts$axis_tick, tickangle = -30, automargin = TRUE,
-                     categoryorder = "array",
-                     categoryarray = unique(es$cell_type)),
-        yaxis = list(title = list(text = y_label, font = fonts$axis_title),
-                     tickfont = fonts$axis_tick, automargin = TRUE),
+        xaxis = list(title = list(text = "", font = fonts$axis_title), type = "linear", tickmode = "array",
+                     tickvals = seq_along(cell_order) - 1, ticktext = phenotype_text(cell_order),
+                     range = c(-0.5, length(cell_order) - 0.5),
+                     tickfont = fonts$axis_tick, tickangle = -30, automargin = TRUE),
+        yaxis = c(list(title = list(text = y_label, font = fonts$axis_title),
+                       tickfont = fonts$axis_tick, automargin = TRUE),
+                  if (!is.null(axis)) list(range = axis$range, autorange = FALSE)),
         legend = list(title = list(text = "Status", font = fonts$legend_title),
-                      font = fonts$legend_text),
+                      font = fonts$legend_text, groupclick = "togglegroup"),
         shapes = shapes
       ) %>%
         plotly_islet_config("spatial_enrichment_bars")
     })
 
-    # ==== Card B-Right: Enrichment/Proportion Heatmap ====
+    # ==== Card B-Right: donor heatmap (owner review, 2026-10-20) ====
+    # One row per donor, grouped by status, so the spread between donors behind each bar of the left chart is
+    # visible. It replaced a status heatmap that drew the same numbers as the bar chart.
+    output$enrichment_heatmap_plot <- renderUI({
+      n_donors <- length(unique(nbr_comp()$`Case ID`))
+      plotlyOutput(ns("enrichment_heatmap"), height = paste0(max(500, 22 * n_donors + 180), "px"))
+    })
     output$enrichment_heatmap <- renderPlotly({
-      es <- enrich_summary()
-      req(es)
-
+      dv <- enrich_donor_values()
+      req(dv)
       region <- input$enrich_region %||% "peri"
-      # Per-cell numeric overlay toggle (default on). NULL-safe so the overlay
-      # is present on the first render before the checkbox registers.
-      show_vals <- isTRUE(input$enrich_show_values %||% TRUE)
-
-      # Pivot to matrix: cell_type x donor_status
-      status_order <- c("ND", "Aab+", "T1D")
-      cell_types <- unique(es$cell_type)
-      statuses <- intersect(status_order, unique(es$donor_status))
-
-      mat <- matrix(NA_real_, nrow = length(statuses), ncol = length(cell_types),
-                    dimnames = list(statuses, cell_types))
-      for (i in seq_len(nrow(es))) {
-        s <- es$donor_status[i]
-        ct <- es$cell_type[i]
-        if (as.character(s) %in% rownames(mat) && ct %in% colnames(mat))
-          mat[as.character(s), ct] <- es$z_summary[i]
-      }
-
-      # Annotation text: more decimals for proportions (small numbers)
-      fmt <- if (region == "peri") "%.2f" else "%.4f"
-      text_mat <- matrix(sprintf(fmt, mat), nrow = nrow(mat), ncol = ncol(mat))
-      text_mat[is.na(mat)] <- ""
-
+      cell_types <- intersect(names(phenotype_options()), unique(dv$cell_type))
+      donors <- unique(dv[, c("case_id", "donor_status")])
+      donors <- donors[order(match(donors$donor_status, STATUS_ORDER), suppressWarnings(as.numeric(donors$case_id))), ]
+      row_lab <- paste0(donors$case_id, " (", donors$donor_status, ")")
+      mat <- matrix(NA_real_, nrow = nrow(donors), ncol = length(cell_types), dimnames = list(row_lab, cell_types))
+      mat[cbind(match(dv$case_id, donors$case_id), match(dv$cell_type, cell_types))] <- dv$value
+      # No values in the cells (owner, 2026-10-27: "no values"); hover gives each one.
+      # The color range ends at the 95th percentile of the values (owner, 2026-11-24: one donor's CD8a, z 3.7 when
+      # 95 % of the values are within 1.1, washed out every other cell); values beyond it show at full color and the
+      # hover gives each true value.
+      lim <- enrichment_color_limit(mat, symmetric = region == "peri")
       if (region == "peri") {
-        # Diverging for z-scores (symmetric around 0)
-        z_abs_max <- max(abs(mat), na.rm = TRUE)
-        if (!is.finite(z_abs_max) || z_abs_max == 0) z_abs_max <- 1
-        colorscale <- list(c(0, "#2166AC"), c(0.5, "#FFFFFF"), c(1, "#B2182B"))
-        zmin <- -z_abs_max; zmax <- z_abs_max
-        cb_title <- "z-score"
-        title_text <- paste0(input$enrich_stat %||% "Median", " Enrichment z-score")
+        colorscale <- list(c(0, "#2166AC"), c(0.5, "#FFFFFF"), c(1, "#B2182B")); zmin <- -lim$limit; zmax <- lim$limit
       } else {
-        # Sequential for proportions (0 to max)
-        zmax <- max(mat, na.rm = TRUE)
-        if (!is.finite(zmax) || zmax == 0) zmax <- 0.1
-        colorscale <- list(c(0, "#FFFFFF"), c(0.5, "#FDB863"), c(1, "#B2182B"))
-        zmin <- 0
-        cb_title <- "Proportion"
-        region_label <- if (region == "core") "Core" else "Peri-islet"
-        title_text <- paste0(input$enrich_stat %||% "Median", " ", region_label, " Proportion")
+        colorscale <- list(c(0, "#FFFFFF"), c(0.5, "#FDB863"), c(1, "#B2182B")); zmin <- 0; zmax <- lim$limit
       }
-
+      label <- enrich_measure_label()
+      # Lines between the status groups.
+      breaks <- which(diff(match(donors$donor_status, STATUS_ORDER)) != 0)
+      shapes <- lapply(breaks, function(b) list(type = "line", xref = "paper", x0 = 0, x1 = 1, yref = "y",
+                                                 y0 = b - 0.5, y1 = b - 0.5, line = list(color = islet_ink(), width = 2)))
       fonts <- plotly_islet_fonts()
-      plot_ly(
-        x = colnames(mat), y = rownames(mat), z = mat,
-        type = "heatmap",
-        colorscale = colorscale,
-        zmin = zmin, zmax = zmax,
-        text = if (show_vals) text_mat else NULL,
-        texttemplate = if (show_vals) "%{text}" else NULL,
-        textfont = if (show_vals) list(size = ISLET_FONT_SIZES$dense_min) else NULL,
-        hovertemplate = paste0("%{x}<br>%{y}<br>", cb_title, " = %{z:.4f}<extra></extra>"),
-        showscale = TRUE,
-        colorbar = list(title = list(text = cb_title, font = fonts$colorbar_title),
-                        tickfont = fonts$axis_tick)
-      ) %>% layout(
-        font = fonts$global,
-        title = list(text = title_text, font = fonts$title),
-        # automargin: phenotype names are long and angled at -30 deg, so without
-        # it plotly clips them against a fixed margin — which reads as "the font
-        # is too small" when the real problem is the label is cut off.
-        xaxis = list(title = list(text = "", font = fonts$axis_title),
-                     tickfont = fonts$axis_tick, tickangle = -30, automargin = TRUE),
-        yaxis = list(title = list(text = "", font = fonts$axis_title),
-                     tickfont = fonts$axis_tick, autorange = "reversed",
-                     automargin = TRUE)
-      ) %>%
-        plotly_islet_config("spatial_enrichment_heatmap")
+      plot_ly(x = phenotype_text(colnames(mat)), y = rownames(mat), z = mat, type = "heatmap", colorscale = colorscale,
+              zmin = zmin, zmax = zmax,
+              hovertemplate = paste0("%{x}<br>Donor %{y}<br>", label, " = %{z:.4f}<extra></extra>"),
+              colorbar = list(title = list(text = paste0(if (region == "peri") "z" else "Proportion",
+                                                         if (lim$clipped > 0) paste0("<br>(", lim$clipped,
+                                                           " beyond ", if (region == "peri") "\u00b1" else "",
+                                                           signif(lim$limit, 2), ")") else ""),
+                                           font = fonts$colorbar_title), tickfont = fonts$axis_tick)) %>%
+        layout(font = fonts$global, title = list(text = paste0(label, " by donor"), font = fonts$title),
+               shapes = shapes,
+               xaxis = list(title = list(text = ""), tickfont = fonts$axis_tick, tickangle = -30, automargin = TRUE),
+               yaxis = list(title = list(text = ""), tickfont = list(size = ISLET_FONT_SIZES$dense_min),
+                            tickmode = "array", tickvals = row_lab, ticktext = row_lab,
+                            categoryorder = "array", categoryarray = row_lab,
+                            autorange = "reversed", automargin = TRUE, type = "category")) %>%
+        plotly_islet_config("spatial_enrichment_donor_heatmap")
     })
 
-    # ==== Card C-Left: Distance Box Plots ====
-    # Card C-Left data, extracted so `dl_distance_csv` exports the same per-islet
-    # rows and outlier flags the box plot draws.
-    distance_data <- reactive({
-      comp <- nbr_comp()
-      req(comp, "Donor Status" %in% colnames(comp))
-      metric <- input$distance_metric %||% "min_dist_immune_mean"
-      req(metric %in% colnames(comp))
+    # The profile's container grows with the composition rows (one per phenotype or marker).
+    cd_composition_height <- function(n_items) max(520, 150 * n_items + 110)
+    output$distance_profile_plot <- renderUI({
+      n <- if (identical(input$dist_ptype %||% "density", "composition")) length(input$dist_comp_items) else 0
+      plotlyOutput(ns("immune_distance_kde"), height = paste0(if (n) cd_composition_height(n) else 520, "px"))
+    })
 
-      # Build label dynamically: aggregate "Immune (all)" or per-phenotype label
-      if (metric == "min_dist_immune_mean") {
-        metric_label <- "Min Distance to Immune (all)"
-      } else {
-        opts <- phenotype_options()
-        match <- Filter(function(o) !is.na(o$min_dist) && o$min_dist == metric, opts)
-        metric_label <- if (length(match) > 0)
-          paste0("Min Distance to ", match[[1]]$label) else metric
-      }
-
-      df <- data.frame(
-        value = comp[[metric]],
-        status = comp$`Donor Status`,
-        case_id = if ("Case ID" %in% colnames(comp)) comp$`Case ID` else NA,
-        islet_key = if ("islet_key" %in% colnames(comp)) comp$islet_key else NA_character_,
-        stringsAsFactors = FALSE
-      )
-
-      # Count non-NA per group before filtering
+    # ==== Distance-to-islet profile: per-cell density and composition across the tissue ====
+    # (release Parquet/DuckDB; development CSV, symlog axis; ported from Senior.) Its donor-averaged KDE view was
+    # removed in the owner review of 2026-10-20: that table holds only core and band cells, so it stopped at 20 um,
+    # and the Immune gradient card now shows the donor-fair profile.
+    # The profile's query and the settings that define it, shared by the plot and its CSV so the export is
+    # exactly the plotted table.
+    dist_profile_data <- reactive({
+      ptype <- input$dist_ptype %||% "density"
+      # The distance used: the reviewer's choice when the root has the Islet-only column (v9), else the only one.
+      dist_col <- if (cell_distance_has_islet_distance() &&
+                      identical(input$dist_to %||% "signed_dist_islet", "signed_dist_islet")) "signed_dist_islet"
+                  else "signed_dist"
+      dist_label <- if (identical(dist_col, "signed_dist_islet")) "nearest Islet" else "nearest Islet or Cluster"
+      mode  <- input$dist_mode %||% "phenotype"
+      norm  <- input$dist_norm %||% "prop"
       status_order <- c("ND", "Aab+", "T1D")
-      n_total <- tapply(df$value, df$status, length)
-      n_valid <- tapply(df$value, df$status, function(x) sum(is.finite(x)))
-      na_rate <- 1 - sum(is.finite(df$value)) / nrow(df)
-
-      df <- df[is.finite(df$value), , drop = FALSE]
-      if (nrow(df) == 0) {
-        return(list(empty = paste0(metric_label, " \u2014 all NA"),
-                    label = metric_label, metric = metric))
+      statuses <- intersect(status_order, input$dist_status %||% status_order)
+      req(length(statuses) > 0)
+      out <- list(ptype = ptype, dist_col = dist_col, dist_label = dist_label, mode = mode, norm = norm,
+                  statuses = statuses, status_order = status_order)
+      if (identical(ptype, "composition")) {
+        items <- intersect(input$dist_comp_items, dist_items())
+        if (!identical(mode, "marker")) items <- phenotype_partition_labels(items)
+        req(length(items) > 0)
+        res <- query_cell_distance_composition(mode, items, statuses, norm, dist_col)
+        req(res, nrow(res$comp) > 0)
+        out$items <- items
+      } else {
+        group <- input$dist_group %||% "__all__"
+        choices <- if (identical(mode, "marker")) dist_items() else
+          unlist(phenotype_grouped_choices(dist_items()), use.names = FALSE)
+        if (!(group %in% c("__all__", choices))) group <- "__all__"
+        res <- query_cell_distance_hist(mode, group, statuses, norm, dist_col = dist_col)
+        req(res, nrow(res$hist) > 0)
+        out$group <- group
       }
-
-      # Outlier handling via shared helper, applied to log1p(distance) to
-      # tame the long right tail; ghost \u00d7 markers preserve visibility.
-      df <- flag_outliers(df, value_col = "value", group_col = "status",
-                          method = "zscore", threshold = outlier_threshold(),
-                          transform = "log1p",
-                          enabled = isTRUE(remove_outliers()))
-      filter_summary <- summarize_outlier_filter(df)
-      filter_summary$label <- if (filter_summary$enabled) {
-        sprintf("|z| > %g per donor status on log(1+distance)",
-                suppressWarnings(as.numeric(outlier_threshold())))
-      } else filter_summary$label
-
-      list(label = metric_label, metric = metric, islets = df,
-           filter_summary = filter_summary, status_order = status_order,
-           n_total = n_total, n_valid = n_valid, na_rate = na_rate)
+      out$res <- res
+      out
     })
 
-    output$distance_boxplot <- renderPlotly({
-      d <- distance_data()
-      req(d)
-      metric_label <- d$label
-
-      # Populate the per-card outlier table reactiveVal (consumed by the
-      # `distance_outlier_info` renderUI below).
-      flagged <- if (is.null(d$islets)) NULL else d$islets[d$islets$is_outlier, , drop = FALSE]
-      if (!is.null(flagged) && nrow(flagged) > 0) {
-        distance_outliers(data.frame(
-          Phenotype     = metric_label,
-          Case_ID       = flagged$case_id,
-          Islet         = flagged$islet_key,
-          Donor_Status  = flagged$status,
-          Distance_um   = round(flagged$value, 1),
-          Z_Score_log1p = round(flagged$outlier_score, 2),
-          stringsAsFactors = FALSE
-        ))
-      } else {
-        distance_outliers(NULL)
-      }
-      if (!is.null(d$empty)) return(plotly_islet_empty(d$empty))
-
-      df <- d$islets; filter_summary <- d$filter_summary
-      status_order <- d$status_order
-      n_total <- d$n_total; n_valid <- d$n_valid; na_rate <- d$na_rate
-
-      df_ghost <- df[df$is_outlier, , drop = FALSE]
-      df_box   <- if (isTRUE(remove_outliers())) df[!df$is_outlier, , drop = FALSE] else df
-
-      df_box$status <- factor(df_box$status, levels = intersect(status_order, unique(df_box$status)))
-      if (nrow(df_ghost) > 0) {
-        df_ghost$status <- factor(df_ghost$status, levels = levels(df_box$status))
-      }
-      dcols <- donor_colors_reactive()
-      pt_sz <- input$nbr_pt_size %||% 5
-      pt_al <- 1 - (input$nbr_pt_alpha %||% 0.6)
-
-      # Subtitle with N per group
-      n_labels <- sapply(levels(df_box$status), function(s) {
-        nv <- n_valid[s]
-        nt <- n_total[s]
-        if (is.na(nv)) nv <- 0
-        if (is.na(nt)) nt <- 0
-        paste0(s, ": ", nv, "/", nt)
-      })
-      subtitle <- paste0("Non-NA: ", paste(n_labels, collapse = ", "),
-                          " (", round(na_rate * 100, 0), "% NA overall)")
-      excl_suffix <- if (filter_summary$enabled && filter_summary$n_excluded > 0) {
-        sprintf(" | %d excluded (%s)", filter_summary$n_excluded, filter_summary$label)
-      } else if (!filter_summary$enabled) {
-        " | outlier filter OFF"
-      } else {
-        ""
-      }
-
-      p <- plot_ly()
-      for (s in levels(df_box$status)) {
-        sub <- df_box[df_box$status == s, , drop = FALSE]
-        if (nrow(sub) == 0) next
-        p <- p %>% add_trace(
-          y = sub$value, x = s, name = s,
-          type = "box",
-          boxpoints = "all", jitter = 0.3, pointpos = -1.5,
-          marker = list(size = pt_sz, opacity = pt_al, color = dcols[s]),
-          line = list(color = dcols[s]),
-          fillcolor = paste0(dcols[s], "44"),
-          hoverinfo = "y"
-        )
-      }
-      # Ghost layer: excluded outliers as faint grey \u00d7 markers per group
-      if (nrow(df_ghost) > 0) {
-        for (s in levels(df_box$status)) {
-          gsub_ <- df_ghost[df_ghost$status == s, , drop = FALSE]
-          if (nrow(gsub_) == 0) next
-          p <- p %>% add_trace(
-            y = gsub_$value, x = rep(s, nrow(gsub_)),
-            type = "scatter", mode = "markers",
-            marker = list(symbol = "x", size = pt_sz * 1.2,
-                          color = "rgba(80,80,80,0.55)",
-                          line = list(color = "rgba(50,50,50,0.7)", width = 0.8)),
-            showlegend = FALSE,
-            hoverinfo = "text",
-            text = paste0("Excluded outlier \u00b7 z = ",
-                          sprintf("%.2f", gsub_$outlier_score),
-                          " \u00b7 distance = ", round(gsub_$value, 1), " \u00b5m"),
-            name = paste0(s, " (excluded)")
-          )
-        }
-      }
-      fonts <- plotly_islet_fonts()
-      p %>% layout(
-        font = fonts$global,
-        title = list(text = paste0(metric_label, "<br><sup>", subtitle, excl_suffix, "</sup>"),
-                     font = fonts$title),
-        xaxis = list(title = list(text = "", font = fonts$axis_title),
-                     tickfont = fonts$axis_tick, categoryorder = "array",
-                     categoryarray = c("ND", "Aab+", "T1D")),
-        yaxis = list(title = list(text = paste0("Distance (\u00b5m)"), font = fonts$axis_title),
-                     tickfont = fonts$axis_tick),
-        showlegend = FALSE
-      ) %>%
-        plotly_islet_config(paste0("spatial_distance_box_", gsub("[^A-Za-z0-9_]", "_", d$metric)))
-    })
-
-    # Card C-Left CSV: per-islet distances with the log1p outlier flags.
-    output$dl_distance_csv <- downloadHandler(
-      filename = function() paste0("spatial_distance_",
-                                   format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
+    output$dl_distance_profile_csv <- downloadHandler(
+      filename = function() paste0("spatial_distance_profile_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
       content = function(file) {
-        d <- tryCatch(distance_data(), error = function(e) NULL)
-        out <- NULL
-        if (!is.null(d) && !is.null(d$islets)) {
-          isl <- d$islets
-          out <- data.frame(
-            metric        = d$label,
-            case_id       = isl$case_id,
-            islet_key     = isl$islet_key,
-            donor_status  = isl$status,
-            distance_um   = isl$value,
-            is_outlier    = isl$is_outlier,
-            z_log1p       = isl$outlier_score,
-            stringsAsFactors = FALSE)
+        d <- dist_profile_data()
+        composition <- identical(d$ptype, "composition")
+        tab <- if (composition) {
+          x <- d$res$comp
+          data.frame(donor_status = x$donor_status, item = x$item, distance_um = x$x,
+                     cells = x$n, cells_at_distance = x$total,
+                     value = x$val, stringsAsFactors = FALSE)
+        } else {
+          x <- d$res$hist
+          data.frame(donor_status = x$donor_status, distance_um = x$real_x, symlog_x = x$x,
+                     value = x$dens, raw_density = x$raw_dens, cells = x$n, stringsAsFactors = FALSE)
         }
-        fs <- if (is.null(d)) NULL else d$filter_summary
-        write_islet_csv(file, out, islet_csv_header(
-          "Spatial Card C — min distance to nearest cell of type, per islet",
-          paste("Metric:", if (is.null(d)) "(none)" else d$label),
-          paste("Donor groups:", paste(input$groups %||% "(all)", collapse = ", ")),
-          paste("Min cells per islet (core+peri):", input$nbr_min_cells %||% 1),
-          paste("Outlier rule:", if (is.null(fs)) "n/a"
-                                 else if (isTRUE(fs$enabled))
-                                   paste0(fs$label, "; ", fs$n_excluded, " of ", fs$n_total, " excluded")
-                                 else "OFF"),
-          "is_outlier marks the ghost x markers; rows are NOT dropped from this file so the full distribution is exportable."
+        tab <- tab[order(match(tab$donor_status, d$status_order), tab[[if (composition) "item" else "distance_um"]],
+                         tab$distance_um), , drop = FALSE]
+        n_by <- if (!composition) unlist(d$res$n_by_status) else NULL
+        write_islet_csv(file, tab, islet_csv_header(
+          "Spatial — distance-to-islet profile",
+          paste("Plot:", if (composition) "Composition bars" else "Density curves"),
+          paste("Signed distance to the", d$dist_label, "(negative = inside the border)"),
+          paste("Group by:", if (identical(d$mode, "marker")) "Marker+" else "Phenotype"),
+          if (composition) paste("Items:", paste(d$items, collapse = ", "))
+          else paste("Show:", if (identical(d$group, "__all__")) "All cells" else d$group),
+          paste("Y-axis:", if (identical(d$norm, "prop")) "Proportion" else "Raw count"),
+          paste("Disease status:", paste(d$statuses, collapse = ", ")),
+          if (length(n_by)) paste("Cells per status:", paste(names(n_by), formatC(n_by, big.mark = ","),
+                                                             sep = " = ", collapse = "; ")),
+          "Pooled per cell: every cell counts once, so donors with more cells weigh more.",
+          if (composition) "value = proportion of the cells at that distance (or the cell count when Raw count) per 5 µm bin; distance_um is the bin position."
+          else paste0("value = plotted density per µm with Gaussian smoothing (bandwidth ", CD_DENSITY_BW_UM,
+                      " µm). raw_density = unsmoothed density in the same units. cells = observed bin count.")
         ))
       }
     )
 
-    # ==== Card C-Right: two views selected by input$dist_view ====
-    #  "kde"      = donor-averaged signed-distance KDE over islet-associated
-    #               cells (release Parquet; development CSV) — the DEFAULT.
-    #  "cellwise" = per-cell tissue-wide distance density + phenotype composition
-    #               (release Parquet/DuckDB; development CSV, symlog axis) — ported from Senior.
-    load_immune_kde_data <- function() {
-      load_signed_distance_kde()
-    }
-
     output$immune_distance_kde <- renderPlotly({
-      view <- input$dist_view %||% "kde"
-
-      if (identical(view, "kde")) {
-        kde_df <- load_immune_kde_data()
-        req(kde_df)
-
-        # Safety net: a stale CSV without case_id collapses to one donor per
-        # status (degrades to pooled, never crashes). The regenerated CSV has it.
-        if (!"case_id" %in% colnames(kde_df)) kde_df$case_id <- kde_df$donor_status
-
-        cell_type <- input$kde_immune_type %||% "all"
-        metric <- input$kde_metric %||% "shape"
-        # Filter to selected phenotype. "all" = the IMMUNE_TYPES aggregate,
-        # flagged by is_immune (same set as Card C-left's min_dist_immune_mean).
-        if (identical(cell_type, "all")) {
-          df <- if ("is_immune" %in% colnames(kde_df))
-                  kde_df[kde_df$is_immune == 1, , drop = FALSE] else kde_df
-          type_label <- "Immune (all)"
-        } else {
-          df <- kde_df[kde_df$phenotype == cell_type, , drop = FALSE]
-          type_label <- .lookup_pheno_label(cell_type)
-        }
-
-        # Filter to selected donor status groups (sidebar)
-        if (!is.null(input$groups)) {
-          df <- df[df$donor_status %in% input$groups, , drop = FALSE]
-        }
-        req(nrow(df) > 0)
-
-        # Clip to 1st-99th percentile
-        q_lo <- quantile(df$signed_dist, 0.01, na.rm = TRUE)
-        q_hi <- quantile(df$signed_dist, 0.99, na.rm = TRUE)
-        df <- df[df$signed_dist >= q_lo & df$signed_dist <= q_hi, , drop = FALSE]
-        req(nrow(df) > 0)
-
-        status_order <- c("ND", "Aab+", "T1D")
-        df$donor_status <- factor(df$donor_status, levels = intersect(status_order, unique(df$donor_status)))
-        dcols <- donor_colors_reactive()
-
-        # Per-donor densities on a shared grid, averaged with EQUAL donor weight
-        # (removes pseudoreplication, e.g. ND donor 6356 = 71% of ND's APC cells).
-        #   shape     -> MEAN of per-donor densities that each integrate to 1
-        #   abundance -> MEDIAN of per-donor densities scaled by that donor's count
-        grid_x <- seq(q_lo, q_hi, length.out = 512)
-        bw <- tryCatch(stats::bw.nrd0(df$signed_dist[is.finite(df$signed_dist)]),
-                       error = function(e) NULL)
-        dens_one <- function(v) {
-          v <- v[is.finite(v)]
-          if (length(v) < 2) return(NULL)
-          d <- if (is.null(bw)) density(v, n = 512, from = q_lo, to = q_hi)
-               else            density(v, bw = bw, n = 512, from = q_lo, to = q_hi)
-          if (identical(metric, "abundance")) d$y * length(v) else d$y
-        }
-        agg_donors <- function(mat) {
-          if (identical(metric, "abundance")) apply(mat, 1, median) else rowMeans(mat)
-        }
-
-        kde_list <- list(); n_donors <- list(); n_cells <- list(); y_max <- 0
-        for (s in levels(df$donor_status)) {
-          sdf <- df[df$donor_status == s, , drop = FALSE]
-          cols <- list()
-          for (dn in unique(sdf$case_id)) {
-            y <- dens_one(sdf$signed_dist[sdf$case_id == dn])
-            if (!is.null(y)) cols[[length(cols) + 1L]] <- y
-          }
-          if (length(cols) < 1) next
-          ybar <- agg_donors(do.call(cbind, cols))
-          kde_list[[s]] <- ybar
-          n_donors[[s]] <- length(cols)
-          n_cells[[s]]  <- nrow(sdf)
-          y_max <- max(y_max, max(ybar))
-        }
-        req(length(kde_list) > 0)
-
-        y_title <- if (identical(metric, "abundance"))
-                     "Median cells per µm per donor" else "Per-donor mean density (area = 1)"
-
-        fonts <- plotly_islet_fonts()
-        p <- plot_ly()
-        for (s in names(kde_list)) {
-          ybar <- kde_list[[s]]
-          lbl <- paste0(s, " (", n_donors[[s]], " donors, ",
-                        formatC(n_cells[[s]], big.mark = ","), " cells)")
-          p <- p %>% add_trace(
-            x = grid_x, y = ybar, type = "scatter", mode = "lines", name = lbl,
-            line = list(color = dcols[s], width = 2.5),
-            fill = "tozeroy", fillcolor = paste0(dcols[s], "22"),
-            hoverinfo = "text",
-            text = paste0(lbl, "<br>dist = ", round(grid_x, 1), " µm<br>",
-                          y_title, " = ", signif(ybar, 3)))
-        }
-        p <- p %>% add_trace(x = c(0, 0), y = c(0, y_max * 1.05),
-          type = "scatter", mode = "lines",
-          line = list(color = "#333", width = 1.5, dash = "dash"),
-          showlegend = FALSE, hoverinfo = "none")
-        p %>% layout(
-          font = fonts$global, margin = list(t = 96),
-          title = list(text = paste0(type_label, " — Distance from Islet"),
-                       font = fonts$title, y = 0.97, yanchor = "top"),
-          xaxis = list(title = list(text = "Signed distance (µm) — inside islet ← 0 → outside",
-                                    font = fonts$axis_title),
-                       tickfont = fonts$axis_tick, zeroline = FALSE),
-          yaxis = list(title = list(text = y_title, font = fonts$axis_title),
-                       tickfont = fonts$axis_tick),
-          legend = list(orientation = "h", x = 0.5, xanchor = "center",
-                        y = 1.0, yanchor = "bottom",
-                        title = list(text = "Status (donor-averaged):",
-                                     font = fonts$legend_title, side = "top"),
-                        font = fonts$legend_text)
-        ) %>%
-          plotly_islet_config(paste0("spatial_distance_kde_", gsub("[^A-Za-z0-9_]", "_", type_label)))
-
-      } else {
-        ptype <- input$dist_ptype %||% "density"
-        mode  <- input$dist_mode %||% "phenotype"
-        norm  <- input$dist_norm %||% "prop"
-        status_order <- c("ND", "Aab+", "T1D")
-        statuses <- intersect(status_order, input$dist_status %||% status_order)
-        req(length(statuses) > 0)
+      {
+        d <- dist_profile_data()
+        ptype <- d$ptype; dist_col <- d$dist_col; dist_label <- d$dist_label
+        mode <- d$mode; norm <- d$norm; status_order <- d$status_order; statuses <- d$statuses
         dcols <- donor_colors_reactive()
         fonts <- plotly_islet_fonts()
         item_colors <- if (identical(mode, "marker")) CELL_DIST_MARKER_COLORS else PHENOTYPE_COLORS
 
         if (identical(ptype, "composition")) {
-          # ---- Composition: stacked bars (phenotype or marker), one facet per status ----
-          items <- input$dist_comp_items
-          req(length(items) > 0)
-          res <- query_cell_distance_composition(mode, items, statuses, norm)
-          req(res, nrow(res$comp) > 0)
+          # ---- Composition: one row per phenotype or marker, one column per donor status ----
+          # Owner, 2026-10-20: markers drawn side by side hid small proportions next to large ones, so each item has
+          # its own row and y-axis, shared by the three statuses of that row (the same y scaling for each group).
+          items <- d$items
+          res <- d$res
           comp <- res$comp
           present <- intersect(status_order, unique(comp$donor_status))
-          pcols <- item_colors[items]; pcols[is.na(pcols)] <- "#999999"; names(pcols) <- items
-          y_lab <- if (identical(norm, "prop")) "fraction of class cells" else "cells"
-          panels <- lapply(present, function(s) {
-            ss <- comp[comp$donor_status == s, , drop = FALSE]
-            pp <- plot_ly()
-            for (m in items) {
-              sub <- ss[ss$item == m, , drop = FALSE]
+          items <- items[items %in% comp$item]
+          req(length(items) > 0)
+          pcols <- if (identical(mode, "marker")) {
+            item_colors[items]
+          } else phenotype_palette_for(items, item_colors)
+          pcols[is.na(pcols)] <- "#999999"; names(pcols) <- items
+          y_lab <- if (identical(norm, "prop")) "proportion of the cells at that distance" else "cells"
+          height <- cd_composition_height(length(items))
+          gap <- 34 / (height - 140)
+          panels <- list()
+          for (m in items) {
+            row_max <- max(comp$val[comp$item == m], na.rm = TRUE)
+            y_range <- c(0, if (is.finite(row_max) && row_max > 0) row_max * 1.08 else 1)
+            y_ticks <- pretty(y_range, n = 3)
+            y_ticks <- y_ticks[y_ticks >= y_range[1] & y_ticks <= y_range[2]]
+            for (s in present) {
+              sub <- comp[comp$item == m & comp$donor_status == s, , drop = FALSE]
               sub <- sub[order(sub$binx), , drop = FALSE]
-              if (nrow(sub) == 0) next
-              pp <- pp %>% add_trace(
-                x = sub$x, y = sub$val, type = "bar",
-                name = m, legendgroup = m, showlegend = identical(s, present[1]),
-                marker = list(color = unname(pcols[m])),
-                hoverinfo = "text",
-                hovertext = paste0(s, " · ", m, "<br>dist ≈ ", round(sub$x), " µm<br>",
-                                   formatC(sub$n, big.mark = ","), " cells"))
+              pp <- plot_ly() %>%
+                add_trace(x = sub$x, y = sub$val, type = "bar", marker = list(color = unname(pcols[m])),
+                          showlegend = FALSE, hoverinfo = "text",
+                          hovertext = paste0(s, " · ", phenotype_text(m), "<br>dist ≈ ", round(sub$x), " µm<br>",
+                                             formatC(sub$n, big.mark = ","), " of ",
+                                             formatC(sub$total, big.mark = ","), " cells (",
+                                             scales::label_percent(accuracy = NULL)(sub$n / sub$total), ")")) %>%
+                add_trace(x = c(0, 0), y = y_range, type = "scatter", mode = "lines",
+                          line = list(color = islet_ink(), width = 1.2, dash = "dash"),
+                          showlegend = FALSE, hoverinfo = "none") %>%
+                # The outer edge of the 20 um peri-islet band.
+                add_trace(x = c(CD_BAND_UM, CD_BAND_UM), y = y_range, type = "scatter", mode = "lines",
+                          line = list(color = islet_ink(), width = 1.1, dash = "dot"),
+                          showlegend = FALSE, hoverinfo = "text",
+                          hovertext = paste0(CD_BAND_UM, " \u00b5m: band edge")) %>%
+                layout(bargap = 0.1,
+                       xaxis = list(title = "", tickfont = fonts$axis_tick, zeroline = FALSE,
+                                    range = c(res$lo, CD_MAX_OUTSIDE_UM), dtick = 40),
+                       yaxis = list(title = list(text = ""),
+                                    tickfont = list(size = ISLET_FONT_SIZES$dense_min), range = y_range,
+                                    showticklabels = identical(s, present[1]),
+                                    tickmode = if (identical(norm, "prop")) "array" else "auto",
+                                    tickvals = if (identical(norm, "prop")) y_ticks else NULL,
+                                    ticktext = if (identical(norm, "prop"))
+                                      scales::label_percent(accuracy = NULL)(y_ticks) else NULL))
+              panels[[length(panels) + 1L]] <- pp
             }
-            tot <- stats::aggregate(val ~ binx, ss, sum)
-            ymax <- if (nrow(tot)) max(tot$val) else 1
-            pp <- pp %>% add_trace(x = c(0, 0), y = c(0, ymax * 1.02),
-              type = "scatter", mode = "lines",
-              line = list(color = "#333", width = 1.4, dash = "dash"),
-              showlegend = FALSE, hoverinfo = "none")
-            pp %>% layout(barmode = "stack",
-              xaxis = list(title = "", tickfont = fonts$axis_tick, zeroline = FALSE),
-              yaxis = list(title = list(text = s, font = fonts$legend_title),
-                           tickfont = fonts$axis_tick))
+          }
+          fig <- plotly::subplot(panels, nrows = length(items), shareX = TRUE, titleY = TRUE,
+                                 margin = c(0.025, 0.01, gap / 2, gap / 2))
+          heads <- lapply(seq_along(present), function(j) list(
+            text = paste0("<b>", present[j], "</b>"), x = (j - 0.5) / length(present), y = 1, xref = "paper",
+            yref = "paper", yshift = 30, xanchor = "center", yanchor = "bottom", showarrow = FALSE,
+            font = fonts$legend_title))
+          # Horizontal row headings leave long phenotype names room to fit without touching adjacent rows.
+          row_tops <- sort(unique(vapply(fig$x$layout[grep("^yaxis[0-9]*$", names(fig$x$layout))],
+                                        function(axis) axis$domain[2], numeric(1))), decreasing = TRUE)
+          row_heads <- lapply(seq_along(items), function(i) {
+            list(text = phenotype_text(items[i]), x = 0, y = row_tops[i],
+                 xref = "paper", yref = "paper", yshift = 3, xanchor = "left", yanchor = "bottom",
+                 showarrow = FALSE, font = fonts$legend_title)
           })
-          fig <- if (length(panels) == 1) panels[[1]]
-                 else plotly::subplot(panels, nrows = length(panels), shareX = TRUE,
-                                      titleY = TRUE, margin = 0.04)
           fig %>% layout(
-            font = fonts$global,
-            margin = list(t = 58, b = 62),
-            legend = list(orientation = "h", x = 0.5, xanchor = "center",
-                          y = 1.0, yanchor = "bottom", font = fonts$legend_text),
-            annotations = list(list(
-              text = paste0("Signed distance (µm) — inside ← 0 → outside   ·   y = ", y_lab),
-              x = 0.5, y = -0.09, xref = "paper", yref = "paper",
+            font = fonts$global, showlegend = FALSE,
+            margin = list(t = 70, b = 70, l = 80),
+            annotations = c(heads, row_heads, list(list(
+              text = paste0("Signed distance to the ", dist_label, " (µm) — inside ← 0 → outside   ·   y = ", y_lab),
+              x = 0.5, y = -48 / height, xref = "paper", yref = "paper",
               xanchor = "center", yanchor = "top", showarrow = FALSE,
-              font = fonts$axis_title))
+              font = fonts$axis_title)))
           ) %>% plotly_islet_config("spatial_cell_distance_composition")
 
         } else {
           # ---- Density: symlog filled curves per status (pooled per cell) ----
-          group <- input$dist_group %||% "__all__"
-          res <- query_cell_distance_hist(mode, group, statuses, norm)
-          req(res, nrow(res$hist) > 0)
+          group <- d$group
+          res <- d$res
           hist <- res$hist
           present <- intersect(status_order, unique(hist$donor_status))
           y_max <- max(hist$dens)
           type_label <- if (identical(group, "__all__")) "All cells"
-                        else if (identical(mode, "marker")) paste0(group, "+") else group
-          y_title <- if (identical(norm, "prop")) "Fraction of class cells per µm"
-                     else "Cells per µm of distance"
+                        else if (identical(mode, "marker")) paste0(group, "+") else phenotype_text(group)
+          y_title <- if (identical(norm, "prop")) "Smoothed fraction of class cells per µm"
+                     else "Smoothed cells per µm of distance"
           leg_title <- if (identical(norm, "prop")) "Status (proportion of class):"
                        else "Status (pooled counts):"
           p <- plot_ly()
@@ -2218,18 +2129,25 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
           }
           p <- p %>% add_trace(x = c(0, 0), y = c(0, y_max * 1.05),
             type = "scatter", mode = "lines",
-            line = list(color = "#333", width = 1.5, dash = "dash"),
-            showlegend = FALSE, hoverinfo = "none")
+            line = list(color = islet_ink(), width = 1.5, dash = "dash"),
+            showlegend = FALSE, hoverinfo = "none") %>%
+            # The outer edge of the 20 um peri-islet band (the axis is symlog, so place it on that scale).
+            add_trace(x = rep(cd_symlog(CD_BAND_UM), 2), y = c(0, y_max * 1.05), type = "scatter", mode = "lines",
+                      line = list(color = islet_ink(), width = 1.2, dash = "dot"),
+                      showlegend = FALSE, hoverinfo = "text", hovertext = paste0(CD_BAND_UM, " \u00b5m: band edge"))
           ticks <- cd_symlog_ticks(res$lo, res$hi)
           p %>% layout(
             font = fonts$global,
             margin = list(t = 80),
             title = list(text = paste0(type_label, " — distance from islet"),
                          font = fonts$title, y = 0.97, yanchor = "top"),
-            xaxis = list(title = list(text = "Signed distance (µm, symlog) — inside ← 0 → outside",
+            xaxis = list(title = list(text = paste0("Signed distance to the ", dist_label,
+                                                    " (µm, symlog) — inside ← 0 → outside"),
                                       font = fonts$axis_title),
                          tickmode = "array", tickvals = ticks$vals, ticktext = ticks$text,
-                         tickfont = fonts$axis_tick, zeroline = FALSE),
+                         tickfont = fonts$axis_tick, zeroline = FALSE,
+                         # A little past 200 um so the last tick shows.
+                         range = c(cd_symlog(res$lo), cd_symlog(CD_MAX_OUTSIDE_UM) + 0.02)),
             yaxis = list(title = list(text = y_title, font = fonts$axis_title),
                          tickfont = fonts$axis_tick),
             legend = list(orientation = "h", x = 0.5, xanchor = "center",
@@ -2241,19 +2159,6 @@ spatial_server <- function(id, prepared, palette = reactive(PHENOTYPE_COLORS),
         }
       }
     })
-
-    # ---- Inline "see all rules" links under Card A/C phenotype hints ----
-    for (id in c("show_phenotype_rules_inline_a",
-                 "show_phenotype_rules_inline_scatter",
-                 "show_phenotype_rules_inline_dist",
-                 "show_phenotype_rules_inline_kde")) {
-      local({
-        nm <- id
-        observeEvent(input[[nm]],
-                     { showModal(phenotype_rules_modal_ui()) },
-                     ignoreInit = TRUE)
-      })
-    }
 
   })
 }

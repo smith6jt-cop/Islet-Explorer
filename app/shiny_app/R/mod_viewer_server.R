@@ -8,6 +8,20 @@ viewer_server <- function(id, forced_image, current_tab) {
     iframe_id <- ns("avivator_viewer")
     wrap_id   <- ns("viewer_wrap")
 
+    # Wait for the browser's actual origin and application path before making
+    # an image URL. Latch this session metadata once complete so subsequent
+    # clientData updates cannot reload the WebGL iframe.
+    session_origin <- reactiveVal(NULL)
+    observe({
+      if (!is.null(isolate(session_origin()))) return()
+      fields <- c("url_protocol", "url_hostname", "url_port", "url_pathname")
+      origin <- setNames(lapply(fields, function(field) session$clientData[[field]]), fields)
+      if (any(vapply(origin, is.null, logical(1)))) return()
+      if (!origin$url_protocol %in% c("http:", "https:") ||
+          !nzchar(origin$url_hostname) || !nzchar(origin$url_pathname)) return()
+      session_origin(origin)
+    })
+
     # Images available to pick from (www/local_images + LOCAL_IMAGE_ROOT).
     available_images_r <- reactive({
       imgs <- character(0)
@@ -19,17 +33,19 @@ viewer_server <- function(id, forced_image, current_tab) {
       if (!is.null(local_root) && nzchar(local_root) && dir.exists(local_root)) {
         imgs <- unique(c(imgs, list.files(local_root, pattern = "\\.ome\\.tiff?$", ignore.case = TRUE)))
       }
-      imgs
+      # Never offer an excluded donor's image, whichever folder supplies it.
+      donor <- sub("^.*_([0-9]+)\\.ome\\.tiff?$", "\\1", imgs, ignore.case = TRUE)
+      imgs[!islet_canonical_donor_id(donor) %in% ISLET_EXCLUDED_DONORS]
     })
 
     # The basename currently being viewed (forced image wins, then the user's
     # dropdown choice, then the first available image).
     selected_basename_r <- reactive({
-      fi <- forced_image()
-      if (!is.null(fi) && nzchar(fi)) return(fi)
-      si <- input$selected_image
-      if (!is.null(si) && nzchar(si)) return(si)
       ai <- available_images_r()
+      fi <- forced_image()
+      if (!is.null(fi) && islet_valid_asset_basename(fi, ai)) return(fi)
+      si <- input$selected_image
+      if (!is.null(si) && islet_valid_asset_basename(si, ai)) return(si)
       if (length(ai) > 0) return(ai[[1]])
       NULL
     })
@@ -42,7 +58,9 @@ viewer_server <- function(id, forced_image, current_tab) {
     # changes are instead pushed into the existing iframe (see observeEvent).
     has_image_now <- reactive({
       sb <- selected_basename_r()
-      !is.null(avivator_base) && !is.null(sb) && nzchar(sb)
+      info <- viewer_info()
+      !is.null(avivator_base) && !is.null(sb) && nzchar(sb) &&
+        isTRUE(info$ok) && !is.null(info$image_url) && nzchar(info$image_url)
     })
     has_image_stable <- reactiveVal(FALSE)
     observe({ has_image_stable(isTRUE(has_image_now())) })
@@ -54,6 +72,8 @@ viewer_server <- function(id, forced_image, current_tab) {
         image_rel = NULL, image_app_url = NULL, asset_diag = NULL, env = NULL
       )
       if (is.null(avivator_base)) return(info)
+      origin <- session_origin()
+      if (is.null(origin)) return(info)
 
       sel_basename <- selected_basename_r()
 
@@ -64,10 +84,10 @@ viewer_server <- function(id, forced_image, current_tab) {
         if (!is.null(local_images_root) && dir.exists(local_images_root)) {
           resource_candidate <- file.path(local_images_root, sel_basename)
         }
-        if (file.exists(www_candidate)) {
-          rel_url <- paste("local_images", sel_basename, sep = "/")
-        } else if (!is.null(resource_candidate) && file.exists(resource_candidate)) {
+        if (!is.null(resource_candidate) && file.exists(resource_candidate)) {
           rel_url <- paste("images", sel_basename, sep = "/")
+        } else if (file.exists(www_candidate)) {
+          rel_url <- paste("local_images", sel_basename, sep = "/")
         } else {
           rel_url <- paste("local_images", sel_basename, sep = "/")
         }
@@ -78,12 +98,9 @@ viewer_server <- function(id, forced_image, current_tab) {
       resolved_public_url <- NULL
       if (!is.null(rel_url) && nzchar(rel_url)) {
         info$image_rel <- rel_url
-        # The session URL origin (protocol/host/port/pathname) is fixed for the
-        # lifetime of the session. Isolate the clientData reads so any churn in
-        # session$clientData$url_* cannot re-trigger this reactive — which would
-        # otherwise rebuild the viewer iframe and flicker the WebGL canvas.
-        resolved_app_url    <- isolate(build_app_absolute_url(session, rel_url))
-        resolved_public_url <- isolate(build_public_http_url(session, rel_url))
+        origin_session <- list(clientData = origin)
+        resolved_app_url    <- build_app_absolute_url(origin_session, rel_url)
+        resolved_public_url <- build_public_http_url(origin_session, rel_url)
         info$image_app_url    <- resolved_app_url
         info$image_public_url <- resolved_public_url
       }
@@ -97,11 +114,9 @@ viewer_server <- function(id, forced_image, current_tab) {
         sel_url <- default_image_url
       }
 
-      params <- list()
-      if (!is.null(sel_url)) {
-        params[["image_url"]] <- utils::URLencode(sel_url, reserved = FALSE)
-        info$image_url <- resolved_app_url %||% sel_url
-      }
+      if (is.null(sel_url) || !nzchar(sel_url)) return(info)
+      params <- list(image_url = utils::URLencode(sel_url, reserved = FALSE))
+      info$image_url <- resolved_app_url %||% sel_url
 
       ch_b64 <- tryCatch(build_channel_config_b64(channel_names_vec), error = function(e) NULL)
       if (!is.null(ch_b64) && nzchar(ch_b64)) {
@@ -122,9 +137,6 @@ viewer_server <- function(id, forced_image, current_tab) {
       if (VIEWER_DEBUG_ENABLED) {
         info$env <- isolate(detect_environment(session))
         info$asset_diag <- isolate(probe_viewer_asset(session, rel_url))
-        cat("[VIEWER] sel:", sel_basename %||% "NULL",
-            "rel:", rel_url %||% "NULL",
-            "src:", info$iframe_src %||% "NULL", "\n")
       }
       info
     })
@@ -151,7 +163,7 @@ viewer_server <- function(id, forced_image, current_tab) {
           )
         } else {
           tags$div(
-            style = "padding: 10px; background-color: #fff3cd; border: 1px solid #ffc107; margin-bottom: 10px;",
+            style = "padding: 10px; background-color: var(--islet-warn-bg); border: 1px solid var(--islet-warn-border); margin-bottom: 10px;",
             tags$strong("No images found."),
             " Place OME-TIFF files in ", tags$code("app/shiny_app/www/local_images/"),
             " or set ", tags$code("LOCAL_IMAGE_ROOT"), " environment variable."
@@ -184,8 +196,8 @@ viewer_server <- function(id, forced_image, current_tab) {
 
       if (is.null(avivator_base)) {
         return(tagList(
-          tags$div(style = "color:#b00;", "Local Avivator static build not found under shiny/www/avivator."),
-          tags$div(style = "color:#666; font-size:90%;",
+          tags$div(style = "color:var(--islet-danger-fg);", "Local Avivator static build not found under shiny/www/avivator."),
+          tags$div(style = "color:var(--islet-fg-muted); font-size:90%;",
                    "To install: run scripts/install_avivator.sh (requires Node >= 18) or place a prebuilt bundle under shiny/www/avivator.")
         ))
       }
@@ -196,7 +208,7 @@ viewer_server <- function(id, forced_image, current_tab) {
       ready <- has_image_stable()
       if (!isTRUE(ready)) {
         return(tags$div(
-          style = "padding: 20px; text-align: center; color: #666;",
+          style = "padding: 20px; text-align: center; color: var(--islet-fg-muted);",
           "Select an image from the dropdown above to view it in AVIVATOR."
         ))
       }
@@ -204,7 +216,7 @@ viewer_server <- function(id, forced_image, current_tab) {
       src0 <- isolate(viewer_info()$iframe_src)
       if (is.null(src0) || !nzchar(src0)) {
         return(tags$div(
-          style = "padding: 20px; text-align: center; color: #666;",
+          style = "padding: 20px; text-align: center; color: var(--islet-fg-muted);",
           "Select an image from the dropdown above to view it in AVIVATOR."
         ))
       }
@@ -212,12 +224,9 @@ viewer_server <- function(id, forced_image, current_tab) {
       tags$div(
         id = wrap_id,
         style = "position: relative;",
-        tags$div(
-          style = "padding: 6px 10px; background-color: #f6f8fa; color: #666; font-size: 90%; margin-bottom: 6px; border: 1px solid #e1e4e8; border-radius: 3px;",
-          "Click inside the viewer to enable pan/zoom and wheel zoom."
-        ),
         tags$iframe(
           id = iframe_id, src = src0, `data-relsrc` = src0,
+          title = "Interactive pancreatic tissue image viewer",
           width = "100%", frameBorder = 0, allowfullscreen = NA,
           tabindex = "0", allow = "fullscreen",
           style = "width:100%; height:calc(100vh - 180px); border:0;"

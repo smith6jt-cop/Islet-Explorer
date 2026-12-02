@@ -1,6 +1,73 @@
 # CLAUDE.md - Pipeline Scripts
 
-Pipeline scripts that build the data files consumed by the Shiny app. The top-level `CLAUDE.md` covers the high-level data lineage and run commands. This file documents the batch-correction pipeline, pseudotime modes, and per-script details.
+**Current selected-component v2 release:** production `pubapps-2026-11-components-v1`
+is live and verified as of 2026-11-03 02:42 UTC (November 2 local), with all
+15 authenticated-access and 49 browser checks passing. The separate strict-DuckDB
+dev release is also live, verified at 12:42 UTC from source `378843e`, image
+`e704ac2a…`; see [its deployment receipt](../docs/dev_duckdb_deployment_20261103.md). Read [the current build](../docs/component_build_v2_20261102.md) and
+[resolution contract](../docs/component_resolution_20261102.md): exact named v19 endocrine membership,
+evidence-preserving Unclassified outcomes, the four-type denominator, and
+classifier-lineage proof with unchanged geometry. Scientific source is
+`67ee6c9`; the matching image/release source is `e5689f6`. The security session
+owns [actual deployment status](../docs/container_security_20261102.md). The earlier v1 build counts,
+pending-decision language and service snapshots below are historical.
+
+> **Historical 2026-11-02 v1 workflow and build:** read [the workflow guide](../docs/workflow_user_guide.md), [component build record](../docs/component_build_20261102.md), and [component comparison](../docs/v19_v20_component_comparison_20261102.md). HPG job `49141854`, source `b15f0fc`, assembled the selected component app: all 110,721 named v19 endocrine cells are preserved; the controlled DG update changes 351 Lymphatic-related labels and passes the unrelated-component invariance checks. All-20 Ki67 export QA passes. The build retains 8,629 unresolved endocrine cells and 2,472 boundary conflicts; the corrected-cell object audit fails on 953 populated objects (915 singles, 38 clusters, no islets), plus three single-membership anomalies. The complete 20-image QuPath project is `data/development/qupath-review-20261102-components-v1/project.qpproj`. Image `41e62a97…` matches `b15f0fc`. Production is authorized once actual data/release/runtime checks pass; the known DuckDB finding has a dated nonblocking window through 2026-11-10 UTC, not a permanent deployment hold. No service restart occurred. For future Lymphatic-only revisions, bind frozen calibration/context and run the automatic full-component audit; do not recalibrate all markers on changed structure context. Historical script descriptions below do not override these rules.
+
+> **2026-10-15 owner directives:** donor 78 (HDL078 / HPAP-078) is removed from all analysis. `excluded_donors.csv` is the record and `excluded_donors.py` the guard: cohort loaders (`research/common.py`, `cohort_expansion/prepare_analysis.py`, `build_donor_metadata.py`) and the protein pipeline reject it, so the historical 21-donor `research/cohort-v1.csv` no longer loads. The current protein cohort is `protein_expansion_cohort.csv` (20 donors). All 20 donors are to be reprocessed through one scripted workflow; see [the reprocessing plan](../docs/uniform_reprocessing_plan_20261015.md).
+
+> **2026-10-03 owner decision:** the accepted reconstruction rules and all six donor boundaries are approved. Use Harmony on protein PCA, retain the uncorrected comparison, and preserve original source records. Exact historical typing/encoder recovery and scVI retraining are no longer prerequisites. See the [current implementation record](../docs/protein_expansion_20261003.md); earlier directions below are historical.
+
+Pipeline scripts that build the data files consumed by the Shiny app.
+
+## Restoration checkpoint — 2026-09-23
+
+The original 15-donor builders and trajectory entry points have been restored
+from `000e970`. Their restored defaults are for the frozen original lineage;
+do not run them in place or apply them to candidate inputs. The research
+pipeline below remains isolated and untrusted pending revision and evaluation.
+The owner requires preservation of original IDs, physical geometry,
+measurements, missingness and phenotype labels. A validated common 21-donor
+trajectory, UMAP and Leiden refit may change derived outputs. See the current
+phase-2 contract before any app integration.
+
+## Historical owner correction — 2026-09-19, revised 2026-09-29
+
+[Typing must precede endocrine-normalized trajectory features](../docs/trajectory_typing_reference_20260919.md).
+The nine-marker enhancement recorded in
+`research/cell_typing_requirements-v1.json` is deferred for the current expansion.
+As of 2026-09-29 the original numeric gates were recovered, but the complete
+phenotype rules and scVI encoder were unavailable, and the plan was to resolve
+model projection versus a reviewed joint retrain. The 2026-10-03 owner decision
+superseded that plan: the six additions use the accepted reconstruction rules
+and Harmony on protein PCA, and `retrain_joint_scvi.py` is archived. Historical
+schema 4 ran cell typing before composition and fitted trajectory from typed
+counts; its outputs are not accepted for the restored app.
+
+## Historical offline defaults — 2026-09-22 (superseded)
+
+Current additions follow [phase 2](../docs/donor_expansion_phase2.md).
+The historical 21-donor experiment is documented in [research/README.md](research/README.md).
+The schema-4 path is `research/reprocess_candidate.py` followed by correction,
+typing, composition, trajectory, `build_islet_embedding.py`, runtime
+materialization, validation and finalization. Every builder requires explicit
+input/output roots. Research runners require `--report-root` outside app data.
+The historical local candidate was
+`data/development/all-donor-20260922-trajectory-rank-v2`; preserve the native QuPath
+project, source images, prior candidates and frozen release.
+The fixed 0–1 reference rank is a display/binning artifact: raw pseudotime
+orders observations, and exact ties are spread by SHA-256 of islet ID. Outcome
+trajectory inference uses `pseudotime_raw`, where the ties remain intact.
+The former ND/INS-root, disease-order validation and small/large refits are
+archived under `archive/trajectory-pre-20260916/`. Preserve those historical
+sources and frozen outputs; do not run their defaults against the new candidate.
+Retained gates replace reconstruction of retired labels; unresolved outputs
+remain unavailable. See [the delivery record](../docs/all_donor_delivery.md).
+
+## Historical original-cohort methods
+
+The following descriptions and commands document the frozen original pipeline;
+their old parameters and entry-point arguments are not current defaults.
 
 ## Donor Batch Correction & Pseudotime Modes (Phase 17, Apr 2026)
 
@@ -33,7 +100,7 @@ types).
 python -c "import anndata as ad; a=ad.read_h5ad('data/adata_ins_root.h5ad'); print(a.uns['neighbors']['params'])"
 ```
 
-**Robust root selection** (replaces single-islet `argmax(INS)` over ND): root = medoid of top-50 ND islets by INS in scVI space. Anchored by the centre-of-mass of "healthy ND, INS-high" islets and naturally draws from multiple donors. Current root: index 703, donor 6516, INS 0.663 (99.7th percentile).
+**Robust root selection** (replaces single-islet `argmax(INS)` over ND): root = medoid of top-50 ND islets by INS in scVI space. Anchored by the center-of-mass of "healthy ND, INS-high" islets and naturally draws from multiple donors. Current root: index 703, donor 6516, INS 0.663 (99.7th percentile).
 
 ### Step 5b: Combined-mode pseudotime (Harmony θ=0.1 + structures α=0.15)
 

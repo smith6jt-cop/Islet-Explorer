@@ -1,18 +1,23 @@
 ARG BASE_IMAGE
+FROM ${BASE_IMAGE} AS shiny_server_build
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates curl git python3 xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+COPY deploy/harden-base.sh /opt/islet-server-build/harden-base.sh
+COPY deploy/shiny-server/package.json deploy/shiny-server/npm-shrinkwrap.json /opt/islet-server-build/shiny-server/
+COPY deploy/tests/smoke-shiny-server.py /opt/islet-server-build/smoke-shiny-server.py
+COPY deploy/r-worker.py /opt/islet-server-build/r-worker.py
+COPY deploy/shiny-server.conf /opt/islet-server-build/shiny-server.conf
+# The upstream permission-denial tests and real-R tests must run without root.
+USER shiny
+RUN bash /opt/islet-server-build/harden-base.sh \
+      /tmp/islet-shiny-server /tmp/islet-shiny-server-evidence \
+    && python3 /opt/islet-server-build/smoke-shiny-server.py \
+      /tmp/islet-shiny-server /tmp/islet-shiny-server-evidence/staged-smoke.json \
+      /opt/islet-server-build/shiny-server.conf /opt/islet-server-build/r-worker.py
+
 FROM ${BASE_IMAGE}
-
-ARG BASE_IMAGE
-ARG OCI_CREATED=""
-ARG OCI_REVISION="unknown"
-ARG OCI_VERSION="development"
-
-LABEL org.opencontainers.image.title="Islet Explorer" \
-      org.opencontainers.image.description="Reviewer-facing pancreatic islet explorer for UFRC PubApps" \
-      org.opencontainers.image.source="https://github.com/smith6jt-cop/Islet-Explorer" \
-      org.opencontainers.image.base.name="${BASE_IMAGE}" \
-      org.opencontainers.image.created="${OCI_CREATED}" \
-      org.opencontainers.image.revision="${OCI_REVISION}" \
-      org.opencontainers.image.version="${OCI_VERSION}"
 
 USER root
 
@@ -31,58 +36,88 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NUMEXPR_NUM_THREADS=1
 
 # Build from the repository root with deploy/containerignore. The image contains
-# application code and dependencies only; scientific data and OME-TIFFs are
-# mounted read-only by the PubApps Quadlet unit.
+# installed software only. Application code, scientific data and OME-TIFFs
+# are separately versioned, read-only mounts supplied by the Quadlet unit.
 COPY scripts/install_shiny_deps.R /opt/islet-explorer-build/install_shiny_deps.R
-COPY scripts/verify_release_data.R /srv/islet-explorer/scripts/verify_release_data.R
 COPY deploy/install-production-r-deps.R /opt/islet-explorer-build/install-production-r-deps.R
 COPY deploy/requirements-python.lock /opt/islet-explorer-build/requirements-python.lock
 
 RUN set -eux; \
     apt-get update; \
+    apt-get upgrade -y --no-install-recommends; \
     apt-get install -y --no-install-recommends \
-      build-essential cmake curl gfortran git pkg-config \
-      python3 python3-dev python3-pip python3-venv \
+      build-essential cmake curl gfortran git patch pkg-config \
+      python3 python3-dev python3-pip python3-venv xz-utils \
       libcurl4-openssl-dev libfontconfig1-dev libfribidi-dev \
       libgdal-dev libgeos-dev libhdf5-dev libharfbuzz-dev \
-      libjpeg-dev libmagick++-dev libnlopt-dev libpng-dev \
+      libfreetype-dev libjpeg-dev libmagick++-dev libnlopt-dev libpng-dev zlib1g-dev \
       libproj-dev libssl-dev libtiff-dev libudunits2-dev libxml2-dev; \
-    rm -rf /var/lib/apt/lists/*
+    apt-get remove -y shiny-server; \
+    rm -rf /opt/shiny-server /var/lib/apt/lists/*
+
+COPY --from=shiny_server_build --chown=root:root /tmp/islet-shiny-server /opt/shiny-server
+COPY --from=shiny_server_build --chown=root:root /tmp/islet-shiny-server-evidence /opt/islet-explorer-build/shiny-server
+RUN set -eux; \
+    ln -sf /opt/shiny-server/bin/shiny-server /usr/bin/shiny-server; \
+    test -x /usr/bin/pandoc; \
+    /usr/bin/shiny-server --version; \
+    Rscript -e 'stopifnot(as.character(getRversion()) == "4.5.1")'
 
 # The existing application manifest supplies the core R stack. The production
 # installer additionally makes destiny and DuckDB mandatory and verifies their
 # release versions instead of allowing a best-effort install.
+COPY deploy/patch-duckdb-brotli.py /opt/islet-explorer-build/patch-duckdb-brotli.py
+COPY deploy/patches/duckdb-brotli-CVE-2026-111497.patch /opt/islet-explorer-build/patches/duckdb-brotli-CVE-2026-111497.patch
 RUN Rscript /opt/islet-explorer-build/install-production-r-deps.R
 
+# Remove unused system Python packaging tools only after all installs. Avoid
+# autoremove so scientific shared libraries remain; bound dependent removals to
+# the reviewed build tools and verify the isolated runtime after cleanup. Only
+# the tools the upgraded base actually carries are removed: python3-mako arrives
+# as a dependency of gobject-introspection in some base revisions and not in
+# others, and apt-get aborts on a name that is neither installed nor indexed.
 RUN set -eux; \
     python3 -m venv /opt/islet-explorer-py; \
     /opt/islet-explorer-py/bin/python -m pip install --no-cache-dir 'pip==25.3'; \
-    /opt/islet-explorer-py/bin/python -m pip install --no-cache-dir \
+    MAX_CONCURRENCY=2 /opt/islet-explorer-py/bin/python -m pip install --no-cache-dir \
       --requirement /opt/islet-explorer-build/requirements-python.lock; \
+    removable="$(dpkg-query -W -f='${binary:Package} ${db:Status-Status}\n' \
+      python3-pip python3-setuptools python3-mako python3-wheel 2>/dev/null \
+      | awk '$2 == "installed" { print $1 }')"; \
+    test -n "${removable}"; \
+    printf 'INSTALLED_BUILD_TOOLS=%s\n' "$(printf '%s' "${removable}" | tr '\n' ' ')" \
+      > /opt/islet-explorer-build/system-build-tools-removal.txt; \
+    apt-get -s remove ${removable} \
+      >> /opt/islet-explorer-build/system-build-tools-removal.txt; \
+    awk '$1 == "Remv" { sub(/:.*/, "", $2); if ($2 !~ /^(python3-pip|python3-setuptools|python3-mako|python3-wheel|gobject-introspection|gobject-introspection-bin|libgirepository-1[.]0-dev|libgirepository1[.]0-dev|librsvg2-dev|libmagick\+\+-dev|libmagick\+\+-6[.]q16-dev|libmagickcore-6[.]q16-dev|libmagickwand-6[.]q16-dev)$/) { print "Unexpected removal: " $2; exit 1 } }' \
+      /opt/islet-explorer-build/system-build-tools-removal.txt; \
+    apt-get remove -y ${removable}; \
+    python3 -c 'import importlib.util; assert all(importlib.util.find_spec(p) is None for p in ("pip", "setuptools", "mako", "wheel"))'; \
+    /opt/islet-explorer-py/bin/python -m pip check; \
     /opt/islet-explorer-py/bin/python -c \
       'import anndata, scanpy, igraph, leidenalg, fa2_modified; print("python trajectory dependencies: ok")'
 
-COPY --chown=shiny:shiny app/shiny_app /srv/islet-explorer/app/shiny_app
-COPY --chown=shiny:shiny app/docs/logo.png /srv/islet-explorer/app/docs/logo.png
+# Reuse the licensed fonts in pinned Matplotlib. Minimal system fonts lack the
+# superscript marker signs; fontconfig registration covers ragg and Cairo alike.
+COPY deploy/install-raster-fonts.py /opt/islet-explorer-build/install-raster-fonts.py
+COPY deploy/tests/check-raster-fonts.R /opt/islet-explorer-build/check-raster-fonts.R
+RUN /opt/islet-explorer-py/bin/python /opt/islet-explorer-build/install-raster-fonts.py \
+      --validation-script /opt/islet-explorer-build/check-raster-fonts.R
+
 COPY deploy/shiny-server.conf /etc/shiny-server/shiny-server.conf
 COPY deploy/container-entrypoint.sh /usr/local/bin/islet-container-entrypoint
+COPY deploy/r-worker.py /usr/local/bin/islet-r-worker
 
 RUN set -eux; \
-    rm -f \
-      /srv/islet-explorer/app/shiny_app/.Renviron \
-      /srv/islet-explorer/app/shiny_app/.Rhistory \
-      /srv/islet-explorer/app/shiny_app/APP_LOADED_FLAG \
-      /srv/islet-explorer/app/shiny_app/R/APP_LOADED_FLAG; \
-    rm -rf /srv/islet-explorer/app/shiny_app/www/local_images; \
     mkdir -p \
       /srv/islet-explorer/app/shiny_app/www/local_images \
+      /srv/islet-explorer/scripts \
       /srv/islet-explorer/data \
       /var/log/shiny-server; \
-    rm -f /srv/islet-explorer/app/shiny_app/www/logo.png; \
-    ln -s ../../docs/logo.png /srv/islet-explorer/app/shiny_app/www/logo.png; \
     chmod 0755 /usr/local/bin/islet-container-entrypoint; \
+    chmod 0555 /usr/local/bin/islet-r-worker; \
     chown -R shiny:shiny /srv/islet-explorer /var/log/shiny-server /opt/islet-explorer-py; \
-    Rscript -e 'stopifnot(requireNamespace("shiny", quietly=TRUE), requireNamespace("destiny", quietly=TRUE), requireNamespace("duckdb", quietly=TRUE)); p <- as.data.frame(installed.packages()[, c("Package", "Version", "LibPath", "Repository"), drop=FALSE]); p <- p[order(p$Package), ]; write.table(p, "/opt/islet-explorer-build/R-packages.tsv", sep="\t", row.names=FALSE, quote=FALSE, na="")'; \
+    Rscript -e 'stopifnot(all(vapply(c("shiny", "destiny", "duckdb", "sf", "magick", "reticulate"), requireNamespace, logical(1), quietly=TRUE))); p <- as.data.frame(installed.packages(fields="Repository")[, c("Package", "Version", "LibPath", "Repository"), drop=FALSE]); p <- p[order(p$Package), ]; write.table(p, "/opt/islet-explorer-build/R-packages.tsv", sep="\t", row.names=FALSE, quote=FALSE, na="")'; \
     chmod 0444 /opt/islet-explorer-build/R-packages.tsv
 
 WORKDIR /srv/islet-explorer/app/shiny_app
@@ -95,3 +130,32 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=5 \
 
 ENTRYPOINT ["/usr/local/bin/islet-container-entrypoint"]
 CMD ["/usr/bin/shiny-server"]
+
+# Keep changing runtime metadata after dependency layers so a
+# new Git revision or build timestamp does not invalidate compiled dependencies.
+ARG BASE_IMAGE
+ARG OCI_CREATED=""
+ARG OCI_REVISION="unknown"
+ARG OCI_VERSION="development"
+ARG RUNTIME_INPUTS_SHA256
+
+# Podman can reuse a config-only LABEL layer when only build ARG values change.
+# Materialize the release identity in a tiny layer so the immutable image ID and
+# the OCI labels always identify the requested source revision.
+USER root
+RUN test "${#RUNTIME_INPUTS_SHA256}" = 64 \
+    && printf 'GIT_COMMIT=%s\nOCI_CREATED=%s\nOCI_VERSION=%s\nRUNTIME_INPUTS_SHA256=%s\n' \
+      "${OCI_REVISION}" "${OCI_CREATED}" "${OCI_VERSION}" "${RUNTIME_INPUTS_SHA256}" \
+      > /opt/islet-explorer-build/release-identity.txt \
+    && chmod 0444 /opt/islet-explorer-build/release-identity.txt
+USER shiny
+
+LABEL org.opencontainers.image.title="Islet Explorer runtime" \
+      org.opencontainers.image.description="Software runtime for separately mounted Islet Explorer applications" \
+      io.islet-explorer.runtime-layout="split-v1" \
+      io.islet-explorer.runtime-inputs-sha256="${RUNTIME_INPUTS_SHA256}" \
+      org.opencontainers.image.source="https://github.com/smith6jt-cop/Islet-Explorer" \
+      org.opencontainers.image.base.name="${BASE_IMAGE}" \
+      org.opencontainers.image.created="${OCI_CREATED}" \
+      org.opencontainers.image.revision="${OCI_REVISION}" \
+      org.opencontainers.image.version="${OCI_VERSION}"

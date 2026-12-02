@@ -1,12 +1,29 @@
 # Islet Explorer — Journal Reviewer Guide
 
-This guide describes the frozen PubApps reviewer release. It does not describe dormant
-development modules.
+This guide describes the publication-profile interface. It does not describe dormant
+development modules or certify a scientific data release.
+
+**Current status, 2026-11-04:** production is live as
+`pubapps-2026-11-ui-refresh-1659c9d`. Its schema-5 data passed 25/25 parity
+checks, host verification passed, and authenticated public-proxy acceptance
+passed 15/15. The release preserves the exact named v19 endocrine cells and
+the isolated DG Lymphatic revision. The November 3 display and card-control
+changes are included. Consult the [deployment record](container_security_20261102.md),
+[live receipt](evidence/pubapps_live_20261104_ui_refresh.json), and the review
+round's release/access notice for availability. The strict-DuckDB
+[dev release](evidence/dev_duckdb_deployment_20261103.json) is independently
+live and unchanged. The local preview has been stopped; its historical checks
+are in the [local review record](local_duckdb_review_20261103.md). A designated
+clean off-campus acceptance run and host reboot test remain pending.
+
+The [workflow user guide](workflow_user_guide.md) explains data processing, component
+selection and release checks; the [user guide](user_guide.md) describes controls in more
+detail. A passing software, security or packaging check is not scientific acceptance.
 
 ## Access and data handling
 
-- Requested URL: `https://islet-explorer.rc.ufl.edu/islet-explorer/` (pending UFRC
-  provisioning confirmation; use the access link supplied by the journal).
+- Live URL: `https://islet-explorer.rc.ufl.edu/islet-explorer/` (authentication required;
+  use the access link and release notice supplied by the journal).
 - Username: supplied in the journal's confidential reviewer instructions.
 - Password: supplied separately through the confidential reviewer channel.
 - Supported clients: current desktop Firefox, Chrome, Edge, or Safari. The interface is
@@ -24,6 +41,20 @@ Sensitive reviewer material and should be handled according to the journal's pol
 
 ## Reviewer-visible tabs
 
+The publication profile contains **Plot, Trajectory, Spatial and Viewer**, in that order.
+Counts, phenotype choices and aggregate definitions follow the loaded root's manifest and
+frozen label groups. The v19/v20 comparison cohort has 20 donors (7 ND, 7 Aab+, 6 T1D);
+older 15-donor counts and the legacy 19-rule CSV are not the current data contract.
+The frozen comparison roots are historical references. In the selected-component
+release, endocrine cell totals use exactly Beta, Alpha, Delta and CHGA+
+hormone-negative. Anatomical Islet/Cluster/Single objects are distinct from cell
+identities. Cells without a supported assignment remain visible as Unclassified
+in overall counts, plots and downloads; they do not enter endocrine cell totals.
+An object with no named endocrine core cells retains its structure and counts,
+but its endocrine composition is unavailable. A positive region from the
+original image classifier does not imply a positive corrected mean for every
+cell inside it. The method help records the selected assignment rule.
+
 ### Plot
 
 Explore marker expression, target measurements, hormone fractions, reviewer-facing cell
@@ -40,9 +71,10 @@ features, scanpy diffusion pseudotime, and a PAGA-initialized ForceAtlas2 layout
 expression or a cell-type/endocrine-cell ratio can be displayed against raw or
 rank-normalized pseudotime.
 
-The cell-count range is part of the analytical definition: changing it refits the
-trajectory on the selected islets rather than merely hiding points. The default lower
-bound is 10 cells per islet. Pseudotime is an ordering of compositional similarity, not
+The current fitted cohort comprises endocrine objects with at least ten core cells,
+regardless of Islet/Cluster class; the other tabs' endocrine-object selector does not
+change this definition. The selected marker changes the displayed measurement, not the
+pseudotime axis. Pseudotime is an ordering of compositional similarity, not
 elapsed time or evidence of a causal transition. Donor identity is an important source of
 variation, and the view should not be read as proof that every donor follows one uniform
 ND → Aab+ → T1D path.
@@ -51,12 +83,11 @@ The PAGA coordinates, UMAP coordinates, and multi-feature heatmap rows can be do
 as CSV; publication-sized plots can be downloaded as PNG. Click an islet to open its
 segmentation and cell view.
 
-### Viewer
-
-Inspect the donor OME-TIFF image with the bundled Avivator viewer and configurable marker
-channels. The browser requests only needed byte ranges from the large image. First access
-to an image may be slower than later navigation. Clicking an islet in Plot or Trajectory
-selects the corresponding donor image when that mapping is available.
+For frozen v19/v20, marker values are per-image scaled measurements averaged over core
+cells, not scVI expression. The heatmap separately standardizes its displayed markers.
+CODEX INS intensity is not an approved quantitative between-donor hypothesis endpoint
+under the recorded acquisition restriction; see the
+[measurement review](ins_measurement_review_20261026.md).
 
 ### Spatial
 
@@ -64,6 +95,19 @@ Inspect donor tissue cells, islet Leiden clusters, peri-islet phenotype enrichme
 infiltration, and signed distance from islets. Large tissue views are rendered as static
 plots for stability. Filtered spatial rows and the displayed aggregate results can be
 downloaded where a CSV button is present.
+
+Structure area, cell-area overlap, distance and structure-qualified cell identity are
+different measurements. In the v20 method, marker positivity alone does not assign a
+generic Endothelial or Neural type: those identities require their corresponding
+structure qualification. The current component-selection review must reconcile this
+rule with the selected v19 endocrine cells before a new scientific release.
+
+### Viewer
+
+Inspect the donor OME-TIFF image with the bundled Avivator viewer and configurable marker
+channels. The browser requests only needed byte ranges from the large image. First access
+to an image may be slower than later navigation. Clicking an islet in Plot or Trajectory
+selects the corresponding donor image when that mapping is available.
 
 ## Features intentionally absent
 
@@ -74,7 +118,7 @@ by its server.
 
 ## Reproducibility and problem reports
 
-The reviewer site is pinned to one Git commit, OCI image digest, and checksummed data/image
+A reviewer release is pinned to one Git commit, OCI image digest, and checksummed data/image
 release for the duration of a review round. The project will document any emergency
 security update that changes reviewer-visible behavior.
 

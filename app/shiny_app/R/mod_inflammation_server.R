@@ -38,6 +38,22 @@ INFLAM_FDR_FAMILY <- c("CD8a Tcell", "CD4 Tcell", "B cell",
                        "T cell", "Macrophage", "APCs", "Immune")
 INFLAM_DEFAULT_PHENOTYPES <- INFLAM_FDR_FAMILY
 
+# Presentation projections only: statistical inputs, adjustment families and
+# original cell denominators stay in the unfiltered fitted objects.
+inflammation_display_rows <- function(frame, selected = NULL, column = "phenotype") {
+  if (is.null(frame) || !(column %in% names(frame))) return(frame)
+  allowed <- phenotype_partition_labels(frame[[column]])
+  if (!is.null(selected)) allowed <- intersect(allowed, phenotype_partition_labels(selected))
+  frame[frame[[column]] %in% allowed, , drop = FALSE]
+}
+
+inflammation_fit_display <- function(fit) {
+  allowed <- phenotype_partition_labels(c(fit$res$cell_type, fit$dropped))
+  fit$res <- fit$res[fit$res$cell_type %in% allowed, , drop = FALSE]
+  fit$dropped <- intersect(fit$dropped, allowed)
+  fit
+}
+
 inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLORS)) {
   moduleServer(id, function(input, output, session) {
     ns <- session$ns
@@ -53,6 +69,7 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
       df <- load_cell_distance()
       shiny::validate(shiny::need(!is.null(df) && nrow(df) > 0,
                     "Cell-distance release artifact not found — rebuild the release data."))
+      df$phenotype <- macrophage_profile(df$phenotype)
       df$donor_status <- factor(as.character(df$donor_status), levels = status_levels)
       df[!is.na(df$donor_status), , drop = FALSE]
     })
@@ -117,7 +134,7 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
                     paste(mism, collapse = ", "),
                     paste(sprintf("%.2f", suppressWarnings(as.numeric(d$age))[d$`Case ID` %in% mism]), collapse = ", "),
                     paste(sprintf("%.2f", suppressWarnings(as.numeric(d$age_years_npod))[d$`Case ID` %in% mism]), collapse = ", ")),
-            "The H5AD value is used for all modelling so existing results do not shift.")
+            "The H5AD value is used for all modeling so existing results do not shift.")
         } else NULL
       )
     })
@@ -168,7 +185,7 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
         write_islet_csv(file, cohort(), islet_csv_header(
           "Donor cohort — nPOD clinical metadata",
           "Source: scripts/build_donor_metadata.py -> data/donor_metadata.csv",
-          "age = H5AD value (canonical for modelling); age_years_npod = nPOD record",
+          "age = H5AD value (canonical for modeling); age_years_npod = nPOD record",
           "t1d_duration_years is NA for non-diabetic donors (not applicable, not zero)"))
       }
     )
@@ -241,28 +258,32 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
            n_cells = ab$n_cells, group = grp)
     })
 
+    edger_display <- reactive(inflammation_fit_display(edger_fit()))
+
     output$edger_note <- renderUI({
-      e <- edger_fit()
+      e <- edger_display()
       tags$p(style = "font-size: 12px; color: #666; margin: 4px 0 10px 0; line-height: 1.5;",
         tags$strong(e$label), " — ",
         sprintf("%s cells from %d donors; %d cell type%s tested",
                 formatC(e$n_cells, format = "d", big.mark = ","),
                 length(e$group), e$n_tested, if (e$n_tested == 1) "" else "s"),
-        if (e$n_dropped > 0) sprintf(", %d dropped by filterByExpr (%s)",
-                                     e$n_dropped, paste(e$dropped, collapse = ", ")) else "",
+        if (e$n_dropped > 0) sprintf(", %d dropped by filterByExpr%s",
+                                     e$n_dropped, if (length(e$dropped))
+                                       paste0(" (visible classes: ", paste(phenotype_text(e$dropped), collapse = ", "), ")") else "") else "",
         sprintf(". Common dispersion %.3f (BCV %.2f).", e$dispersion, sqrt(e$dispersion)),
         tags$br(),
         tags$span(style = "color: #888;",
-          "logFC is on a log2 scale after library-size normalisation, so it is a change in ",
+          "logFC is on a log2 scale after library-size normalization, so it is a change in ",
           "abundance rather than in share of the tissue. FDR is Benjamini-Hochberg across ",
-          "the cell types tested in this contrast."))
+          "the cell types tested in this contrast. Hidden classes are omitted from the display; ",
+          "the fitted model and its correction family are unchanged."))
     })
 
     output$edger_table <- renderTable({
-      e <- edger_fit()
+      e <- edger_display()
       r <- e$res
       data.frame(
-        `Cell type` = r$cell_type,
+        `Cell type` = phenotype_text(r$cell_type),
         `log2FC` = sprintf("%.2f", r$logFC),
         `logCPM` = sprintf("%.1f", r$logCPM),
         `p` = format_p_value(r$PValue),
@@ -273,13 +294,13 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
     }, striped = TRUE, bordered = TRUE, spacing = "s", align = "lccccc")
 
     output$edger_volcano <- renderPlotly({
-      e <- edger_fit()
+      e <- edger_display()
       r <- e$res
       r$neglog10 <- -log10(pmax(r$FDR, .Machine$double.xmin))
       r$sig <- ifelse(r$FDR < 0.05,
                       ifelse(r$logFC > 0, "Up (FDR<0.05)", "Down (FDR<0.05)"), "NS")
       r$hover <- sprintf("%s<br>log2FC: %.2f<br>p: %s<br>FDR: %s",
-                         r$cell_type, r$logFC,
+                         phenotype_text(r$cell_type), r$logFC,
                          format_p_value(r$PValue), format_p_value(r$FDR))
       g <- ggplot(r, aes(x = logFC, y = neglog10, colour = sig, text = hover)) +
         geom_hline(yintercept = -log10(0.05), linetype = "dashed", colour = "#999") +
@@ -318,11 +339,11 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
       filename = function() paste0("inflammation_edger_",
                                    format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
       content = function(file) {
-        e <- tryCatch(edger_fit(), error = function(err) NULL)
+        e <- tryCatch(edger_display(), error = function(err) NULL)
         if (is.null(e)) return(write_islet_csv(file, NULL, "edgeR results unavailable"))
         write_islet_csv(file, e$res, islet_csv_header(
           paste0("edgeR differential abundance — ", e$label),
-          "Negative-binomial GLM, quasi-likelihood F-test, library-size normalised",
+          "Negative-binomial GLM, quasi-likelihood F-test, library-size normalized",
           paste("Cells included:", e$n_cells, "| region:", input$edger_region %||% "core_peri"),
           paste("Cell types tested:", e$n_tested,
                 "| dropped by filterByExpr:", e$n_dropped),
@@ -337,14 +358,14 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
 
     output$infil_pheno_ui <- renderUI({
       df <- tryCatch(cells(), error = function(e) NULL)
-      avail <- if (is.null(df)) character(0) else phenotype_keep(sort(unique(as.character(df$phenotype))))
+      avail <- if (is.null(df)) character(0) else phenotype_partition_labels(sort(unique(as.character(df$phenotype))))
       sel <- intersect(INFLAM_DEFAULT_PHENOTYPES, avail)
       if (!length(sel)) sel <- head(avail, 5)
       checkboxGroupInput(ns("infil_phenos"), "Phenotypes",
-                         choices = avail, selected = sel, inline = TRUE)
+                         choices = phenotype_choices_named(avail), selected = sel, inline = TRUE)
     })
 
-    # Steenbuck et al.: score 1 inside the islet, 1/d outside, normalised by the
+    # Steenbuck et al.: score 1 inside the islet, 1/d outside, normalized by the
     # total cell count of the image.
     #
     # THE DENOMINATOR IS THE ADAPTATION THAT MATTERS. Their images are 75 ROIs
@@ -360,7 +381,7 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
     # significant purely on the denominator.
     #
     # Default is therefore the islet-proximal population (the ROI analogue).
-    # Whole-section remains selectable for comparison, clearly labelled.
+    # Whole-section remains selectable for comparison, clearly labeled.
     #
     # The NUMERATOR needs no adaptation: 87.8% of the CD8a score mass already
     # comes from within 20 um of an islet even though only 16% of CD8a cells are
@@ -435,10 +456,10 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
     })
 
     infil_selected <- reactive({
-      sel <- input$infil_phenos
+      sel <- phenotype_partition_labels(input$infil_phenos)
       shiny::validate(shiny::need(length(sel) > 0, "Select at least one phenotype."))
       s <- infiltration()
-      s[s$phenotype %in% sel, , drop = FALSE]
+      inflammation_display_rows(s, sel)
     })
 
     # Donor-level tests: Kruskal-Wallis across the three stages on donor scores,
@@ -463,7 +484,7 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
     # 3 contrasts has a floor of q = 0.167 -- no pairwise contrast could ever
     # reach q < 0.05 whatever the biology. Printing such a column would be a
     # guaranteed false negative dressed as a result. They are reported raw and
-    # labelled exploratory instead.
+    # labeled exploratory instead.
     infil_tests_all <- reactive({
       s <- infiltration()
       phenos <- sort(unique(s$phenotype))
@@ -505,17 +526,17 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
     # Display slice: the ticked phenotypes only. q-values come from the fixed
     # family above and do not change with the selection.
     infil_tests <- reactive({
-      sel <- input$infil_phenos
+      sel <- phenotype_partition_labels(input$infil_phenos)
       shiny::validate(shiny::need(length(sel) > 0, "Select at least one phenotype."))
       t <- infil_tests_all()
-      t[t$phenotype %in% sel, , drop = FALSE]
+      inflammation_display_rows(t, sel)
     })
 
     output$infil_table <- renderTable({
       t <- infil_tests()
       fmt <- function(x) ifelse(is.na(x), "—", formatC(x, format = "g", digits = 3))
       data.frame(
-        Phenotype = paste0(t$phenotype, ifelse(t$in_family, "", " \u2021")),
+        Phenotype = paste0(phenotype_text(t$phenotype), ifelse(t$in_family, "", " \u2021")),
         ND = fmt(t$ND), `Aab+` = fmt(t$`Aab+`), T1D = fmt(t$T1D),
         `KW p` = format_p_value(t$p_kw),
         `KW q` = ifelse(is.na(t$q_kw), "n/a \u2021", format_p_value(t$q_kw)),
@@ -588,7 +609,7 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
       s <- infil_selected()
       s$phenotype <- factor(s$phenotype, levels = sort(unique(s$phenotype)))
       s$hover <- sprintf("%s<br>%s — donor %s<br>score: %.3g",
-                         s$phenotype, s$donor_status, s$case_id, s$infiltration_score)
+                         phenotype_text(s$phenotype), s$donor_status, s$case_id, s$infiltration_score)
       pal <- donor_colors()
       g <- ggplot(s, aes(x = phenotype, y = infiltration_score,
                          colour = donor_status, text = hover)) +
@@ -597,6 +618,7 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
                      position = position_dodge(width = 0.65), width = 0.5,
                      linewidth = 0.4, show.legend = FALSE) +
         scale_colour_manual(values = pal, name = NULL, drop = FALSE) +
+        scale_x_discrete(labels = phenotype_text) +
         labs(x = NULL, y = "Infiltration score (per donor)") +
         theme_islet() +
         theme(legend.position = "bottom",
@@ -628,7 +650,7 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
                                    format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
       content = function(file) {
         s <- tryCatch(infil_selected(), error = function(e) NULL)
-        t <- tryCatch(infil_tests_all(), error = function(e) NULL)
+        t <- tryCatch(inflammation_display_rows(infil_tests_all()), error = function(e) NULL)
         if (is.null(s)) return(write_islet_csv(file, NULL, "No phenotypes selected"))
         hdr <- islet_csv_header(
           "Infiltration score (Steenbuck et al. 2025 definition)",
@@ -644,6 +666,7 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
           paste("FDR family (pre-specified, fixed in source):",
                 paste(INFLAM_FDR_FAMILY, collapse = "; ")),
           "in_family = FALSE rows are reported UNCORRECTED (q_kw is NA) and are exploratory",
+          "Hidden classes are omitted from these display tables; source cells, denominators and fitted tests are unchanged",
           "pairwise Wilcoxon columns are UNCORRECTED by design: at 5 donors per stage the best",
           "  attainable pairwise p is 0.0079, so any BH correction floors above alpha = 0.05")
         # Two blocks in one file. Written through a single open connection:
@@ -660,7 +683,7 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
                          con, row.names = FALSE)
         if (!is.null(t)) {
           writeLines("", con)
-          writeLines("# Donor-level tests (BH across all phenotypes present)", con)
+          writeLines("# Donor-level tests (BH within the pre-specified family)", con)
           utils::write.csv(t, con, row.names = FALSE)
         }
       }
@@ -683,7 +706,7 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
           "forces an adaptation it is stated below."),
         tags$p(
           tags$strong("Differential abundance. "),
-          "Per-donor cell-type counts are modelled with edgeR: ",
+          "Per-donor cell-type counts are modeled with edgeR: ",
           tags$code("filterByExpr"), " → ", tags$code("calcNormFactors"), " → ",
           tags$code("estimateDisp"), " → ", tags$code("glmQLFit"), " → ",
           tags$code("glmQLFTest"), ", with Benjamini-Hochberg across cell types. ",
@@ -692,15 +715,15 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
           tags$strong("Counts rather than proportions is the substantive choice: "),
           "proportions must sum to 1, so the loss of β cells in T1D inflates every other ",
           "cell type's proportion whether or not its absolute abundance moved. The ",
-          "library-size offset removes that artefact."),
+          "library-size offset removes that artifact."),
         tags$p(
           tags$strong("Infiltration score. "),
           "Each cell scores 1 if it lies inside an islet and 1/d otherwise, with d the ",
           "distance in µm from the islet edge; per-donor sums are divided by that donor's ",
           "total cell count. The score rewards accumulation in the peri-islet space and ",
-          "penalises accumulation in distal tissue, which a plain density cannot ",
+          "penalizes accumulation in distal tissue, which a plain density cannot ",
           "distinguish. ", tags$strong("Adaptations: "),
-          "the paper normalises per imaging ROI and we normalise per donor section (this ",
+          "the paper normalizes per imaging ROI and we normalize per donor section (this ",
           "cohort has no ROIs); and 1/d is floored at d = 1 µm so a cell one micron ",
           "outside the edge cannot outweigh a cell inside it."),
         tags$p(
@@ -719,7 +742,7 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
           "that floor by the family size, so a corrected pairwise column would bottom out at ",
           "q = 0.17 \u2014 ", tags$strong("no biology whatsoever could produce a significant ",
           "value in it"), ". Printing one would be a guaranteed false negative dressed as a ",
-          "result, so the pairwise values are reported raw and labelled exploratory. The ",
+          "result, so the pairwise values are reported raw and labeled exploratory. The ",
           "omnibus family is small enough (7) to have genuine headroom: its floor is q = 0.014. ",
           "The card states these limits next to the table so a null reads as ",
           tags$em("underpowered"), ", not as ", tags$em("no effect"), "."),
@@ -747,16 +770,16 @@ inflammation_server <- function(id, prepared, donor_colors = reactive(DONOR_COLO
           "credit. The ambiguity is real but does not drive these results."),
         tags$p(
           tags$strong("Why the denominator is islet-proximal. "),
-          "Steenbuck et al. image 75 islet-centred ROIs per donor, so their per-image ",
+          "Steenbuck et al. image 75 islet-centered ROIs per donor, so their per-image ",
           "denominator is islet-local by construction. Our whole sections are not: the ratio ",
           "of all cells to islet-proximal cells ranges 4.1x to 23.2x across our 15 donors. ",
           "That variation is technical, and it is not confounded with disease stage ",
           "(Kruskal-Wallis p = 0.53), so it does not bias direction \u2014 it inflates variance ",
-          "and costs power. Measured: normalising by the whole section instead of the ",
+          "and costs power. Measured: normalizing by the whole section instead of the ",
           "islet-proximal population moved T cell from p = 0.18 to 0.008, Immune 0.11 to 0.02, ",
           "B cell 0.065 to 0.016 and CD8a T cell 0.027 to 0.011. Three phenotypes crossed from ",
           "null to significant on the denominator alone, which is why the ROI analogue is the ",
-          "default and the whole-section option is labelled as a comparison, not a baseline."),
+          "default and the whole-section option is labeled as a comparison, not a baseline."),
         tags$p(
           tags$strong("What this tab does not do. "),
           "It does not adjust for age, sex or BMI — those adjustments live in the ",

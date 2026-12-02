@@ -27,6 +27,11 @@ geojson_cache <- new.env(parent = emptyenv())
 load_case_geojson <- function(case_id, centroid_x_um = NULL,
                               centroid_y_um = NULL, buffer_um = NULL) {
   if (!SF_AVAILABLE) return(NULL)
+  case_id <- as.character(case_id)
+  if (!islet_safe_path_segment(case_id)) {
+    islet_log_validation_failure("islet_key_invalid")
+    return(NULL)
+  }
 
   has_bbox <- all(vapply(list(centroid_x_um, centroid_y_um, buffer_um),
                          function(x) length(x) == 1L && is.finite(as.numeric(x)),
@@ -56,10 +61,10 @@ load_case_geojson <- function(case_id, centroid_x_um = NULL,
   }
 
   if (!is.null(gpkg_path)) {
-    message("[SEGMENTATION] Querying GeoPackage for case ", case_id,
-            if (has_bbox) " with spatial index" else "")
     geometry <- tryCatch({
-      args <- list(dsn = gpkg_path, layer = "segmentation", quiet = TRUE)
+      # Keep each feature's stored type: by default sf promotes a window of mixed POLYGON and MULTIPOLYGON
+      # features to all-MULTIPOLYGON, which the whole-file development read does not do.
+      args <- list(dsn = gpkg_path, layer = "segmentation", quiet = TRUE, promote_to_multi = FALSE)
       if (has_bbox) {
         x <- as.numeric(centroid_x_um) / PIXEL_SIZE_UM
         y <- as.numeric(centroid_y_um) / PIXEL_SIZE_UM
@@ -74,7 +79,7 @@ load_case_geojson <- function(case_id, centroid_x_um = NULL,
       sf::st_crs(gj) <- NA
       gj
     }, error = function(e) {
-      message("[SEGMENTATION] GeoPackage query failed: ", conditionMessage(e))
+      islet_log_event("segmentation_query_failed")
       NULL
     })
     if (!is.null(geometry)) {
@@ -82,7 +87,7 @@ load_case_geojson <- function(case_id, centroid_x_um = NULL,
     }
     if (islet_is_production()) return(NULL)
   } else if (islet_is_production()) {
-    message("[SEGMENTATION] GeoPackage not found for production case ", case_id)
+    islet_log_event("segmentation_asset_missing")
     return(NULL)
   }
 
@@ -96,27 +101,27 @@ load_case_geojson <- function(case_id, centroid_x_um = NULL,
   }
 
   if (is.null(json_path)) {
-    message("[SEGMENTATION] GeoJSON not found for case ", case_id,
-            " (tried: ", paste(candidate_ids, collapse = ", "), ")")
+    islet_log_event("segmentation_asset_missing")
     return(NULL)
   }
 
-  message("[SEGMENTATION] Loading GeoJSON for case ", case_id, " from ", json_path)
-
   geojson <- tryCatch({
-    gj <- sf::st_read(json_path, quiet = TRUE)
+    # GDAL needs its gzip virtual filesystem to open compressed GeoJSON.
+    dsn <- if (grepl("\\.gz$", json_path)) {
+      paste0("/vsigzip/", normalizePath(json_path, mustWork = TRUE))
+    } else json_path
+    gj <- sf::st_read(dsn, quiet = TRUE, promote_to_multi = FALSE)
     # Remove geographic CRS - these are actually image pixel/micron coordinates, not geographic
     # The GeoJSON export from QuPath uses pixel coordinates but sf assigns WGS84 by default
     sf::st_crs(gj) <- NA
     gj
   }, error = function(e) {
-    message("[SEGMENTATION] Error reading GeoJSON: ", conditionMessage(e))
+    islet_log_event("segmentation_asset_read_failed")
     NULL
   })
 
   if (!is.null(geojson)) {
     .cache_segmentation_region(cache_key, geojson)
-    message("[SEGMENTATION] Cached GeoJSON for case ", case_id, " (", nrow(geojson), " features)")
   }
 
   return(geojson)
@@ -161,7 +166,7 @@ get_classification_name <- function(geojson) {
 # GeoJSON polygons are in pixel coordinates, so we convert um -> pixels
 get_islet_region_polygons <- function(geojson, centroid_x_um, centroid_y_um, buffer_um = 200) {
   if (!SF_AVAILABLE || is.null(geojson) || nrow(geojson) == 0) {
-    return(list(Islet = NULL, IsletExpanded = NULL, Nerve = NULL, Capillary = NULL, Lymphatic = NULL))
+    return(list(Islet = NULL, IsletExpanded = NULL, EndocrineSingle = NULL, Nerve = NULL, Capillary = NULL, Lymphatic = NULL))
   }
 
   # Convert micrometers to pixels for GeoJSON query
@@ -193,26 +198,26 @@ get_islet_region_polygons <- function(geojson, centroid_x_um, centroid_y_um, buf
     }
     bbox_sf
   }, error = function(e) {
-    message("[SEGMENTATION] Bbox creation error: ", conditionMessage(e))
+    islet_log_event("segmentation_bbox_failed")
     NULL
   })
 
   if (is.null(bbox_polygon)) {
-    return(list(Islet = NULL, IsletExpanded = NULL, Nerve = NULL, Capillary = NULL, Lymphatic = NULL))
+    return(list(Islet = NULL, IsletExpanded = NULL, EndocrineSingle = NULL, Nerve = NULL, Capillary = NULL, Lymphatic = NULL))
   }
 
   # Find features that intersect with the bounding box
   intersects <- tryCatch({
     suppressWarnings(sf::st_intersects(geojson, bbox_polygon, sparse = FALSE)[, 1])
   }, error = function(e) {
-    message("[SEGMENTATION] Intersection error: ", conditionMessage(e))
+    islet_log_event("segmentation_intersection_failed")
     rep(FALSE, nrow(geojson))
   })
 
   cropped <- geojson[intersects, ]
 
   if (nrow(cropped) == 0) {
-    return(list(Islet = NULL, IsletExpanded = NULL, Nerve = NULL, Capillary = NULL, Lymphatic = NULL))
+    return(list(Islet = NULL, IsletExpanded = NULL, EndocrineSingle = NULL, Nerve = NULL, Capillary = NULL, Lymphatic = NULL))
   }
 
   # Get classification names
@@ -220,7 +225,8 @@ get_islet_region_polygons <- function(geojson, centroid_x_um, centroid_y_um, buf
 
   # Extract by classification
   result <- list()
-  for (cls in c("Islet", "IsletExpanded", "Nerve", "Capillary", "Lymphatic")) {
+  # EndocrineSingle: a uniform root's Singles, drawn for context only (they are not analysis objects).
+  for (cls in c("Islet", "IsletExpanded", "EndocrineSingle", "Nerve", "Capillary", "Lymphatic")) {
     matches <- grepl(paste0("^", cls, "$"), cls_names, ignore.case = TRUE)
     if (any(matches)) {
       result[[cls]] <- cropped[matches, ]
@@ -236,30 +242,26 @@ get_islet_region_polygons <- function(geojson, centroid_x_um, centroid_y_um, buf
 load_segmentation_data <- function() {
   seg_path <- data_path("annotations.tsv")
   if (!file.exists(seg_path)) {
-    cat("[SEGMENTATION] Annotations file not found at", seg_path, "\n")
+    islet_log_event("segmentation_annotations_missing")
     return(NULL)
   }
 
   tryCatch({
     df <- read.delim(seg_path, stringsAsFactors = FALSE)
-    cat("[SEGMENTATION] Loaded", nrow(df), "segmentation records\n")
 
     # Validate required columns
     required_cols <- c("Image", "Name", "Class", "Centroid X µm", "Centroid Y µm")
     if (!all(required_cols %in% colnames(df))) {
-      warning("[SEGMENTATION] Missing required columns: ",
-              paste(setdiff(required_cols, colnames(df)), collapse = ", "))
+      islet_log_event("segmentation_annotations_schema_invalid")
       return(NULL)
     }
 
     # Filter for islet-related classes
     df <- df[df$Class %in% c("Islet", "ExpandedIslet", "Nerve", "Lymphatic", "Capillary"), ]
-    cat("[SEGMENTATION] Found", nrow(df), "annotations across classes:",
-        paste(unique(df$Class), collapse = ", "), "\n")
 
     df
   }, error = function(e) {
-    cat("[SEGMENTATION] Error loading annotations:", e$message, "\n")
+    islet_log_event("segmentation_annotations_load_failed")
     NULL
   })
 }
@@ -268,25 +270,23 @@ load_segmentation_data <- function() {
 load_islet_spatial_lookup <- function() {
   lookup_path <- data_path("islet_spatial_lookup.csv")
   if (!file.exists(lookup_path)) {
-    cat("[SPATIAL] islet_spatial_lookup.csv not found at", lookup_path, "\n")
+    islet_log_event("islet_spatial_lookup_missing")
     return(NULL)
   }
 
   tryCatch({
     df <- read.csv(lookup_path, stringsAsFactors = FALSE)
-    cat("[SPATIAL] Loaded", nrow(df), "islet spatial records\n")
 
     # Validate required columns
     required_cols <- c("case_id", "islet_key", "centroid_x_um", "centroid_y_um")
     if (!all(required_cols %in% colnames(df))) {
-      warning("[SPATIAL] Missing required columns: ",
-              paste(setdiff(required_cols, colnames(df)), collapse = ", "))
+      islet_log_event("islet_spatial_lookup_schema_invalid")
       return(NULL)
     }
 
     df
   }, error = function(e) {
-    cat("[SPATIAL] Error loading spatial lookup:", e$message, "\n")
+    islet_log_event("islet_spatial_lookup_load_failed")
     NULL
   })
 }
@@ -511,19 +511,25 @@ select_islet_from_key <- function(case_id, islet_key, prepared, selected_islet, 
   note <- function(msg, type = "warning", duration = 3) {
     if (notify) showNotification(msg, type = type, duration = duration)
   }
+  if (is.null(case_id) || is.null(islet_key) ||
+      length(case_id) != 1L || length(islet_key) != 1L ||
+      is.na(case_id) || is.na(islet_key) ||
+      !nzchar(as.character(case_id)) || !nzchar(as.character(islet_key))) {
+    islet_log_validation_failure("islet_key_invalid")
+    note("Could not identify clicked islet"); return(FALSE)
+  }
+  case_id <- as.character(case_id)
+  islet_key <- as.character(islet_key)
+  if (!islet_safe_path_segment(case_id) || !islet_safe_path_segment(islet_key)) {
+    islet_log_validation_failure("islet_key_invalid")
+    note("Could not identify clicked islet"); return(FALSE)
+  }
   if (!SF_AVAILABLE) {
     note("Segmentation requires the 'sf' package", "warning", 5); return(FALSE)
   }
   if (is.null(islet_spatial_lookup)) {
     note("Islet spatial lookup data not available", "warning", 5); return(FALSE)
   }
-  if (is.null(case_id) || is.null(islet_key) ||
-      is.na(case_id) || is.na(islet_key) ||
-      !nzchar(as.character(case_id)) || !nzchar(as.character(islet_key))) {
-    note("Could not identify clicked islet"); return(FALSE)
-  }
-  case_id <- as.character(case_id)
-  islet_key <- as.character(islet_key)
 
   spatial_match <- islet_spatial_lookup[
     islet_spatial_lookup$case_id == case_id &
@@ -542,6 +548,7 @@ select_islet_from_key <- function(case_id, islet_key, prepared, selected_islet, 
   }
 
   if (nrow(spatial_match) == 0) {
+    islet_log_validation_failure("islet_key_invalid")
     note(paste("Spatial data not found for", islet_key, "in case", case_id)); return(FALSE)
   }
 
@@ -641,16 +648,16 @@ build_segmentation_base_plot <- function(info, buffer_um = 150,
 
   # Display names for legend
   display_names <- c(
-    "Islet" = "Islet", "IsletExpanded" = "Peri Boundary",
+    "Islet" = "Islet", "IsletExpanded" = "Peri Boundary", "EndocrineSingle" = "Single endocrine cell",
     "Nerve" = "Nerve", "Capillary" = "Capillary", "Lymphatic" = "Lymphatic"
   )
   display_colors <- c(
-    "Islet" = "#0066CC", "Peri Boundary" = "#00CCCC",
+    "Islet" = "#0066CC", "Peri Boundary" = "#00CCCC", "Single endocrine cell" = "#E69F00",
     "Nerve" = "#CC00CC", "Capillary" = "#CC0000", "Lymphatic" = "#00AA00"
   )
 
   # Combine all visible polygons into one sf with a structure_type column
-  layer_order <- c("IsletExpanded", "Islet", "Lymphatic", "Capillary", "Nerve")
+  layer_order <- c("IsletExpanded", "Islet", "EndocrineSingle", "Lymphatic", "Capillary", "Nerve")
   poly_list <- list()
   for (cls in layer_order) {
     if (cls %in% skip_classes) next
@@ -685,7 +692,6 @@ build_segmentation_base_plot <- function(info, buffer_um = 150,
 # Called by both Trajectory and Plot modules for their respective segmentation outputs
 render_islet_segmentation_plot <- function(info, show_peri_boundary = TRUE, show_structures = TRUE) {
   if (is.null(info)) return(NULL)
-  cat("[SEGMENTATION RENDER] Rendering for case=", info$case_id, ", islet=", info$islet_key, "\n")
 
   p <- build_segmentation_base_plot(info, show_peri_boundary = show_peri_boundary,
                                      show_structures = show_structures)
@@ -718,4 +724,115 @@ render_islet_segmentation_plot <- function(info, show_peri_boundary = TRUE, show
     )
 
   p
+}
+
+# The segmentation map and single cells of the selected object, shared by the Plot, Trajectory and Spatial tabs'
+# `segmentation_viewer_panel` renderUIs (each renders it only while its tab is active: the outputs and inputs inside
+# are root-level and not namespaced, see app.R). `close_id` is the caller's namespaced Close button. "wide" puts the
+# controls, map and composition side by side in a card (Plot, Spatial); "stacked" puts the map over them (the
+# Trajectory tab's narrower column).
+segmentation_viewer_panel_ui <- function(info, close_id, layout = c("wide", "stacked"),
+                                         selected_palette = "High Contrast") {
+  layout <- match.arg(layout)
+  wide <- identical(layout, "wide")
+
+  # Check if single-cell drill-down data exists for this islet
+  cells <- if (drilldown_available()) load_islet_cells(info$case_id, info$islet_key) else NULL
+  has_cells <- !is.null(cells)
+
+  # Marker choices for color-by dropdown
+  marker_choices <- c("phenotype" = "phenotype")
+  if (has_cells) {
+    marker_cols <- setdiff(colnames(cells),
+                           c("X_centroid", "Y_centroid", "phenotype", "cell_region",
+                             "Cell.Area", "Cell Area", "Nucleus.Area", "Nucleus Area"))
+    if (length(marker_cols) > 0) {
+      marker_choices <- c(marker_choices, setNames(marker_cols, marker_cols))
+    }
+  }
+
+  # Build title: "Islet_N (case_id, status, age, sex)"
+  title_detail <- info$case_id
+  if (!is.null(info$donor_status)) title_detail <- paste0(title_detail, ", ", info$donor_status)
+  if (!is.null(info$donor_age) && !is.na(info$donor_age)) title_detail <- paste0(title_detail, ", age ", round(info$donor_age))
+  if (!is.null(info$donor_gender) && !is.na(info$donor_gender) && nzchar(info$donor_gender)) title_detail <- paste0(title_detail, ", ", info$donor_gender)
+  title <- paste0(info$islet_key, " (", title_detail, ")")
+
+  legend_line <- function(colour, label) {
+    div(style = "display: flex; align-items: center; margin-bottom: 8px;",
+      div(style = paste0("width: 24px; height: 3px; background-color: ", colour, "; margin-right: 8px;")),
+      span(label, style = "font-size: 14px;"))
+  }
+  controls <- div(style = "padding: 10px; background-color: var(--islet-surface-2); border-radius: 5px;",
+    if (has_cells) {
+      tagList(
+        h5("Layers", style = "margin-top: 0; font-size: 15px;"),
+        checkboxInput("drilldown_show_cells", "Single Cells", value = TRUE),
+        checkboxInput("drilldown_show_peri_boundary", "Peri Boundary", value = TRUE),
+        checkboxInput("drilldown_show_structures", "Structures", value = TRUE),
+        hr(style = "margin: 8px 0;"),
+        conditionalPanel(
+          condition = "input.drilldown_show_cells",
+          selectInput("drilldown_color_by", "Color by",
+                      choices = marker_choices, selected = "phenotype"),
+          selectInput("drilldown_palette", "Phenotype Palette",
+                      choices = c("Original", "High Contrast", "Colorblind Safe", "Maximum Distinction"),
+                      selected = selected_palette),
+          checkboxInput("drilldown_show_peri", "Show peri-islet cells", value = TRUE)
+        )
+      )
+    } else {
+      tagList(
+        h5("Legend", style = "margin-top: 0; margin-bottom: 10px; font-size: 15px;"),
+        legend_line("#0066CC", "Islet"),
+        legend_line("#00CCCC", "+20µm"),
+        legend_line("#CC00CC", "Nerve"),
+        legend_line("#CC0000", "Capillary"),
+        legend_line("#00AA00", "Lymphatic")
+      )
+    },
+    hr(style = "margin: 8px 0;"),
+    span(paste("Centroid:", round(info$centroid_x, 0), "/", round(info$centroid_y, 0), "µm"),
+         style = "color: var(--islet-fg-muted); font-size: 13px;")
+  )
+  map <- tagList(
+    plotOutput("islet_segmentation_view", height = if (wide) "650px" else "430px"),
+    div(style = "text-align: right; margin-top: 6px;",
+      downloadButton("dl_islet_segmentation_view", "Download PNG",
+                     class = "btn-sm btn-outline-primary")))
+  composition <- if (has_cells) {
+    conditionalPanel(
+      condition = "input.drilldown_show_cells",
+      div(style = paste0("padding: ", if (wide) 15 else 12, "px; background-color: var(--islet-surface-2); border-radius: 5px;"),
+        card_title_help("Cell Composition", style = paste0("margin-top: 0; font-size: ", if (wide) 17 else 16, "px;"),
+          help = list(tags$p("Cells in the selected endocrine object and, when enabled, its peri-islet band."),
+                      unclassified_help_ui())),
+        plotOutput("islet_drilldown_summary", height = if (wide) "400px" else "300px"),
+        div(style = "text-align: right; margin-top: 6px;",
+          downloadButton("dl_islet_drilldown_summary", "Download PNG",
+                         class = "btn-sm btn-outline-primary")),
+        if (wide) hr(),
+        tableOutput("islet_drilldown_table")
+      )
+    )
+  }
+  header <- div(style = "display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;",
+    div(style = "display: flex; align-items: center; gap: 6px;",
+      if (wide) h3(title, style = "margin: 0; color: var(--islet-heading); font-size: 22px;")
+      else h4(title, style = "margin: 0; color: var(--islet-heading); font-size: 20px;"),
+      card_help("Selected endocrine object help",
+        tags$p("The map shows the selected object's boundaries and, when enabled, its cells colored by phenotype or marker."),
+        unclassified_help_ui())),
+    actionButton(close_id, "Close", class = "btn btn-sm btn-outline-secondary"))
+
+  if (wide) {
+    div(class = "card", style = "padding: 20px; margin-bottom: 20px; border: 2px solid #0066CC;",
+      header,
+      # Controls (left), map (center), composition (right)
+      fluidRow(column(2, controls), column(6, map), column(4, composition)))
+  } else {
+    div(header,
+      # Map uses the full card width; controls and composition sit beneath it.
+      fluidRow(column(12, map), column(5, controls), column(7, composition)))
+  }
 }

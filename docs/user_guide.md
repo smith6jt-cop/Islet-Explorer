@@ -1,13 +1,27 @@
 # Islet Explorer — User Guide
 
-Interactive web application for exploring pancreatic islet CODEX multiplexed imaging data from nPOD donors. Tracks insulin loss, immune infiltration, and cellular microenvironment changes across the ND → Aab+ → T1D disease progression.
+Interactive web application for exploring pancreatic islet CODEX multiplexed imaging data from nPOD donors. Compares endocrine composition, immune cells and spatial microenvironments across ND, Aab+ and T1D donor groups; these cross-sectional observations do not establish disease progression.
 
-**Requested reviewer URL (use only after UFRC confirms provisioning)**:
+**2026-11-04:** this guide covers app features. For the complete data-to-app process, use
+[the workflow user guide](workflow_user_guide.md). The
+[selected-component v2 build](component_build_v2_20261102.md) preserves the exact
+named v19 endocrine cells and applies current methods to the remaining cells.
+Production `pubapps-2026-11-ui-corrections-22bb011` is live; all 25 data parity
+checks and 15 authenticated public-proxy checks passed. Consult the
+[deployment record](container_security_20261102.md) and
+[live receipt](evidence/pubapps_live_20261104_ui_corrections.json) for the exact
+image, data, and validation evidence. The separate strict-DuckDB
+[dev release](evidence/dev_duckdb_deployment_20261103.json) is unchanged. The
+production release includes the phenotype-color, two-line logo and Spatial
+axis updates. The local preview has been stopped.
+A designated clean off-campus acceptance run and host reboot test remain pending.
+
+**Live reviewer URL (authentication required)**:
 `https://islet-explorer.rc.ufl.edu/islet-explorer/`
 
-> **Publication profile (August 2026):** Reviewers see Plot, Trajectory, Viewer,
-> and Spatial only. AI, Statistics, and Inflammation are disabled. The concise,
-> release-current instructions are in [reviewer_guide.md](reviewer_guide.md). This longer
+> **Publication profile:** The enabled tabs are Plot, Trajectory, Spatial and Viewer,
+> in that order. AI, Statistics, and Inflammation are disabled. The concise
+> access and feature instructions are in [reviewer_guide.md](reviewer_guide.md). This longer
 > guide retains descriptions of dormant development modules for maintainers; those
 > sections are not claims about the reviewer deployment. The detailed measurements and
 > limitations behind the current composition DPT/PAGA method are recorded in
@@ -36,19 +50,43 @@ Interactive web application for exploring pancreatic islet CODEX multiplexed ima
 
 ### Data Source
 
+The selected-component release uses exactly Beta, Alpha, Delta and CHGA+
+hormone-negative for endocrine cell totals. Islet, Cluster and Single are
+anatomical object classes, not additional cell identities. Unsupported cell
+assignments remain explicit in the scientific data. In the reviewed v27 typing
+there is no Unclassified family: a cell with no typing marker above threshold is
+**Panel undetected**, counted in every total and left out of the trajectory;
+cells with competing markers and no supported identity, and cells outside cell QC,
+are excluded from the app. Earlier data releases keep the four-subclass
+**Unclassified** family.
+An object with no named endocrine core cells still has a structural record,
+but no available endocrine composition or invented embedding value. Use the
+method help and loaded release manifest for the exact generation.
+
 The reviewer release validates a checksummed manifest, loads prepared islet summaries from
 read-only Parquet, queries large spatial tables through embedded DuckDB, and reads the
 trajectory H5AD and composition feature table as separate immutable artifacts. The
-underlying cohort contains:
+frozen v19 and v20 comparison roots both contain:
 
-- **5,214 islets** from 15 nPOD donors (ND, Aab+, T1D)
-- **31 protein markers** (mean expression per islet)
-- **Trajectory source coordinates and marker values**, plus a separately released
-  phenotype-composition matrix used to refit diffusion pseudotime in the app
-- **21 upstream phenotype labels**, of which 12 are retained in reviewer-facing selectors
-- **Donor demographics** (age, sex, autoantibody status)
-- **62 neighborhood metrics** (peri-islet composition, immune infiltration, enrichment z-scores, distances)
-- **QuPath groovy data** (targets, markers, composition, LGALS3)
+- **20 nPOD donors:** 7 ND, 7 Aab+ and 6 T1D. Donor 78 is excluded.
+- **3,199,606 analysis-eligible cells**, with the same UUIDs in both versions.
+- **4,848 analysed endocrine objects** in the assembled metadata: 1,468 Islets and
+  3,380 Clusters. The 5,227 Singles are counted separately, outside this object-analysis
+  cohort. These app counts are not the full upstream geometry inventory.
+- **1,392 saved endocrine-composition embedding objects**, with at least ten core cells.
+- **31 exported marker-value channels**, donor demographics, core/peri composition,
+  and spatial structure measurements. Marker availability and measurement definitions
+  come from the selected root; a measured channel is not necessarily a typing marker.
+
+These counts describe the two frozen comparison artifacts, not an accepted corrected
+release. The root's `uniform_release.json`, label groups and generated release manifest
+define each artifact. Displayed counts also depend on the current filters and available
+measurements. Phenotype choices are derived from that root rather than a fixed list of
+21 labels. See [the component comparison](v19_v20_component_comparison_20261102.md).
+
+**Historical compatibility data:** the earlier 15-donor root had 5,214 trajectory H5AD
+observations and 5,382 prepared core-area/composition rows. Its 21 source labels and
+19-rule CSV describe that older pipeline only; they are not the current cohort contract.
 
 Local development retains the legacy H5AD/Excel loader for pipeline work. Production fails
 closed if a required manifest artifact or hash is missing; it does not silently fall back
@@ -59,7 +97,7 @@ to a different scientific dataset.
 | Group | Color | Description |
 |-------|-------|-------------|
 | **ND** | Steel Blue (#4477AA) | Non-diabetic control donors |
-| **Aab+** | Burnt Umber (#CC6633) | Autoantibody-positive (pre-T1D) |
+| **Aab+** | Burnt Umber (#CC6633) | Autoantibody-positive donors |
 | **T1D** | Forest Green (#228833) | Type 1 diabetic donors |
 
 Colors are configurable via the **Donor Status Colors** palette selector (Paul Tol default, Bright, Okabe-Ito, Diverging). The selector is available on the Plot sidebar, Trajectory tab, and Spatial tab — all stay synced.
@@ -68,70 +106,81 @@ Colors are configurable via the **Donor Status Colors** palette selector (Paul T
 
 ## Cell Phenotypes & Marker Rules
 
-The upstream data carry 21 phenotype labels. The canonical gating CSV contains 19
-hierarchical phenotype rules; four additional residual/aggregate definitions are documented
-in the app. Nine source labels are retired from reviewer-facing selectors, legends, and
-tests, leaving 12 active phenotype choices. The broader rule reference remains visible for
-provenance and interpretation of source artifacts.
+Phenotype choices, group totals and marker-profile names follow the loaded root's frozen
+identity tables and label groups. The current typing registry is
+[`scripts/uniform/typing/registry/`](../scripts/uniform/typing/registry/); an existing frozen
+root must be interpreted with its recorded policy and provenance, not silently reinterpreted
+using a newer registry. Group choices such as **Endocrine (all)**, **T Cell (all)** and
+**Macrophage (all)** are aggregates, not additional cell identities.
 
 ### How to read a rule
 
-Each phenotype is defined by which markers must be **positive** (`+`) and which must be **negative** (`−`). Rules are hierarchical: a sub-phenotype inherits its parent's constraints. For example, the displayed rule for `CD8 T cell` is the union of its row (`CD8a+`, `CD4−`) and its parent `T cell` row (`CD3e+`, `CD20−`, `CD68−`, `CD163−`, …) and so on. Some categories use **any-of** logic (e.g. `Endothelial` requires at least one of `PDPN+ / CD34+ / CD31+`); the rule text spells that out explicitly when it applies.
+`+` and `−` describe positivity against the image's recorded marker level. Final v20
+uses whole-cell positivity; CD3e, CD68, CD163 and ECAD use separate membrane measurements
+when comparing competing identities. Ki67 uses the nucleus upstream, but neither frozen
+v19 nor v20 exports that state. The new component build carries `Ki67_pos` through
+cell, donor and distance exports with its nuclear measurement/threshold provenance;
+it remains separate from identity and the 31-marker embedding panel.
+
+Endocrine names require endocrine-object membership and marker evidence. The final v20
+method names a hormone-positive cell by its unique highest scaled INS, GCG or SST value;
+CHGA-positive cells without a positive hormone have the explicit **CHGA+ hormone-negative**
+label. Pixel-classifier positivity and corrected whole-cell positivity are different
+measurements. Retained `Islet`, `EndocrineCluster` or `EndocrineSingle` labels must not be
+presented as resolved endocrine types. The unresolved Cluster/Single definitions and
+inconsistent endocrine aggregates remain release-blocking discrepancies.
+The owner selected v19 endocrine decisions for the combined candidate. Its app and
+QuPath builds are complete, with unresolved assignments retained visibly. See
+[the build record](component_build_20261102.md) and
+[discrepancy trace](endocrine_classifier_discrepancy_20261102.md).
+
+Under the v20 structure-only rule, **Endothelium Blood Vessel**, **Endothelium Lymphatic**
+and **Neural** require the corresponding structure membership, more than half of the cell's
+area inside it, a positive defining marker and the qualifying highest fold over level.
+PDPN/CD34/CD31 positivity alone does not define a current generic Endothelial cell.
+Structure area measurements and structure-qualified cell counts are separate endpoints.
 
 ### Where the rules appear in the app
 
-- **"Phenotype rules — marker definitions" button** at the top of each enabled tab opens a reference table with the 19 CSV rules and 4 explicitly described residual/aggregate definitions. It is a provenance reference, so it is broader than the 12 labels offered in reviewer selectors.
-- **Inline hint under every phenotype selector** — when you change the "Population Measure" (Plot tab) or any of the Spatial Card A / Card C phenotype dropdowns, a small blue box appears underneath showing the active phenotype's rule (e.g. `CD8 T cell` → `CD3e+, CD8a+  —  SMA−, CD20−, CD68−, CD163−, CD4−, …`).
-- **Drill-down composition panel** (right rail of the islet viewer on Plot + Trajectory tabs) — under the per-islet cell count table, an expandable "Marker rules for phenotypes in this islet" section lists every phenotype actually present in the selected islet, colour-coded to match the bar chart, with its full rule.
+- **"?" help icons** (since 2026-10-20, one per card or control panel): a card or Data / View controls panel with something to explain has a "?" beside its title, and its popover explains only that card or panel. Click the icon to open it; click elsewhere or press Escape to close it. Only one is open at a time.
+- **"Phenotype rules — marker definitions" button**, at the top of each tab's Data controls help, opens the root's rule reference. Historical fallback descriptions are not authority for newer typing; use the frozen root's manifest and the workflow record when auditing a definition. The Spatial tab's phenotype choices follow its actual data labels.
+- There are no inline hints under the phenotype selectors and no rules list in the drill-down panel; both were removed on 2026-10-17, when all help text moved into the "?" popovers.
 
-### The 15 markers used by the gating CSV
+### Historical rule references
 
-`INS, GCG, SST, SMA, CD20, CD3e, CD68, CD163, CD8a, CD4, HLADR, PDPN, CD34, CD31, B3TUBB`.
-The H5AD/scVI panel contains 31 markers; additional markers are available for
-visualisation but are not part of the gating CSV. An upstream template once listed
-`CD99` and `CD56`, but neither exists in this 31-plex panel, so those phantom columns
-were removed from the app's canonical rule file.
-
-### Residual categories
-
-Four source-artifact definitions are not formally gated by the CSV. They remain in the
-reference modal for provenance but are retired from reviewer-facing selectors:
-
-- **ECAD+** — epithelial cells (E-cadherin+); residual ductal/exocrine bucket from the upstream single-cell pipeline.
-- **APCs** — antigen-presenting cells aggregate (HLADR+ myeloid lineage). Used by neighborhood metrics.
-- **Structural** — fallback for fibroblast/stroma-like cells negative for every endocrine and immune marker.
-- **Unknown** — cells matching no rule above.
-
-These are described as such inside the in-app modal so users know when a label is a residual bucket rather than a strictly gated phenotype.
+`data/phenotype_rules.csv` retains the older 19-rule hierarchy and its residual categories
+for compatibility with historical data. Its 15-marker list, ECAD+/APCs/Structural/Unknown
+buckets and marker-only Endothelial route must not be used to explain the final v20
+workflow. Current macrophage profiles encode CD68/CD163/LGALS3/CD4 states; conflicts and
+unresolved start classes remain visible as recorded data rather than being renamed.
 
 ---
 
 ## Outlier Handling
 
-Outlier controls apply to Plot and Spatial. The reviewer Trajectory deliberately has no
+Outlier controls apply to the Plot tab. (The Spatial tab's copy was removed on 2026-10-20 with the two
+outlier-filtered cards it drove; every Spatial value is now donor-level.) The reviewer Trajectory deliberately has no
 outlier exclusion: its cell-count cohort defines and refits the axis, so a second hidden
 row-dropping rule would make the trajectory definition ambiguous. The dormant Statistics
 module has its own independent sensitivity control when maintainers enable it.
 
 ### The Rule
 
-**For each donor status (ND, Aab+, T1D), Plot and Spatial Card C flag an islet when its robust |z| — the Iglewicz–Hoaglin modified z-score, `0.6745·(value − median)/MAD` — exceeds the shared slider value (default 3, range 0.5–10, step 0.5).** Median and MAD make the rule robust to right skew and two-sided. When MAD = 0, the calculation falls back to classical mean/SD within that group. Spatial Card C applies it to `log(1 + distance)`.
+**For each donor status (ND, Aab+, T1D), the Plot tab flags an islet when its robust |z| — the Iglewicz–Hoaglin modified z-score, `0.6745·(value − median)/MAD` — exceeds the shared slider value (default 3, range 0.5–10, step 0.5).** Median and MAD make the rule robust to right skew and two-sided. When MAD = 0, the calculation falls back to classical mean/SD within that group.
 
-- **Spatial Card A (Peri-Islet Phenotype Enrichment)**: uses **Tukey 1.5×IQR** per donor status, computed on non-zero values only. Many phenotypes are absent from most islets, so a z-score rule would over-flag the zero mode; the IQR variant tolerates that.
-- **Dormant Statistics module**: uses its own checkbox and threshold; it never synchronizes with the reviewer-visible Plot/Spatial control.
+- **Dormant Statistics module**: uses its own checkbox and threshold; it never synchronizes with the reviewer-visible Plot control.
 
 ### The Control
 
-A checkbox **"Exclude outliers"** plus an **"Outlier z-threshold"** slider lives on the Plot sidebar and is mirrored in the Spatial toolbar. The two views stay synchronized. **Default: checkbox OFF, slider 3.0.** Trajectory has no corresponding control.
+A checkbox **"Exclude outliers"** plus an **"Outlier z-threshold"** slider lives in the Plot tab's Data controls. **Default: checkbox OFF, slider 3.0.** Trajectory has no corresponding control.
 
 If maintainers enable **Statistics**, its dedicated checkbox and slider operate independently
-of Plot/Spatial. A caption reports how many rows the most recent run excluded.
+of Plot. A caption reports how many rows the most recent run excluded.
 
 ### What you see when the filter is ON
 
-- Excluded points still render on the Plot panels and Spatial Card C as **faint grey × markers** ("ghost points") so their locations remain auditable.
-- Plot, Spatial Card A, and Spatial Card C show an exclusion count using the rule that applies to that view.
-- Plot and Spatial Cards A/C provide optional excluded-outlier tables with case, group, value, and score/fence information.
+- Excluded points still render on the Plot panels as **faint gray × markers** ("ghost points") so their locations remain auditable.
+- The Plot tab shows an exclusion count and an optional excluded-outlier table with case, group, value and score.
 - Plot ghost-marker positions are stably jittered, so toggling the control does not shuffle the cloud.
 
 ### What changes when the filter is OFF
@@ -142,7 +191,9 @@ of Plot/Spatial. A caption reports how many rows the most recent run excluded.
 
 ### Why this matters
 
-With 5,214 islets from only 15 donors, a single extreme islet within one donor can dominate the group mean and pull mixed-effects estimates. Keeping the rule visible (count badge + ghost × markers) means you can audit at a glance whether a striking effect is being driven by one or two unusual islets.
+Multiple endocrine objects come from each donor. A single extreme object can influence
+a summary without representing an independent donor. The count badge and ghost markers
+make the effect of the displayed outlier rule inspectable.
 
 ---
 
@@ -168,7 +219,6 @@ A few plots are rendered statically because they would overwhelm an interactive 
 | Trajectory UMAP (donor status) | Trajectory tab | 3000 × 2100 px |
 | Trajectory UMAP (selected feature) | Trajectory tab | 3000 × 2100 px |
 | Multi-feature pseudotime heatmap | Trajectory tab | 3600 × variable px (height scales with marker count) |
-| Spatial donor-status UMAP | Spatial tab | 3000 × 2100 px |
 
 All PNGs are 300 dpi — sized to drop directly into a manuscript or fit a full-screen slide without resampling. Filenames include a timestamp so repeated downloads don't overwrite.
 
@@ -186,37 +236,58 @@ All plots use a consistent font baseline (16pt body text, 18pt titles, ≥12pt f
 
 The Plot tab is the primary exploration interface. It has a **sidebar** (left) and **main panel** (right).
 
-### Sidebar Controls
+### Data And View Controls
 
-- **Mode**: Switch between `Scatter` (feature vs diameter) and `Composition` (cell type proportions)
-- **Feature/Composition selector**: Choose what to plot
-  - *Scatter mode*: Select from markers (31 proteins) or targets (hormone intensities)
-  - *Composition mode*: Three option groups (the previous "Immune Metrics" group of 5 hand-curated ratios was removed in Apr 2026 — use the Spatial tab's per-phenotype enrichment / proportion / distance views instead):
-    - **Hormone Positivity (QuPath threshold)** — Ins_any, Glu_any, Stt_any
-    - **Phenotype Proportions (scVI)** — the 12 retained reviewer-facing phenotypes from the 21-label source artifact
-    - **Peri-Islet Proportions** — proportions of those retained phenotypes in the 20 μm expansion zone around the islet
-- **Metric** (Composition / Microenvironment): Picks the y-axis unit. Labels spell out the denominator explicitly so "density" is never ambiguous — see [Density terminology](#density-terminology) below.
-- **Region**: Filter by tissue region (core only, peri-islet, or all)
-- **Donor Status**: Select disease groups to include (ND, Aab+, T1D)
-- **AAb Filter**: Filter by autoantibody positivity (when available)
-- **Age Range**: Slider to restrict donor age (H5AD only)
-- **Sex**: Checkbox filter (H5AD only)
-- **Min cells/islet**: Filter out islets with fewer than N total cells (core + peri). Default: 1 (no filter). Increase to reduce noise from poorly-measured small islets.
-- **Diameter Range**: Restrict islet diameter in μm
+Both panels start collapsed. Open **Data Controls** to choose the data layer,
+population measure, core/peri region, metric, endocrine object classes, donor
+statuses, autoantibodies, age, sex and diameter range. The two zero-value filters
+apply independently to the left and right plots. Outlier removal is not exposed;
+all objects are retained unless an explicit filter excludes them.
 
-### Main Panel
+**Cell Populations** offers proportions, counts and area-based densities.
+**Microenvironment** offers structural area proportions. Islets and Clusters are
+analysis objects; Singles are counted in **Endocrine Objects Per Donor** and drawn
+on the segmentation map, but do not enter islet-level analyses. Trajectory instead
+uses all endocrine objects with at least ten core cells.
 
-- **Scatter (left)**: Interactive Plotly scatter, diameter vs selected feature, with binned summary lines per donor status. Excluded outliers (see [Outlier Handling](#outlier-handling)) appear as faint grey × ghost markers.
-- **Distribution (right)**: Violin or box plot of the same feature, grouped by donor status. Has its own **independent** "Exclude zero values" checkbox — toggling it no longer affects the left scatter. Outlier ghost × markers render here too.
-- **Outlier Table**: Lists excluded outliers for the selected feature. Hover the "Show excluded-outlier table" checkbox label in the sidebar for the rule.
-- **Click Interaction**: Click any data point to open the segmentation viewer (see [Single-Cell Drill-Down](#single-cell-drill-down))
+Open **View Controls** to set point coloring, donor palette, point size,
+transparency, axis ranges and plot-specific summaries. Each plot card has its own
+**Plot Type** selector. Both card headings identify the selected data layer, and
+both plot titles identify the selected measure. Count and density titles follow
+the chosen metric. Long dropdown labels wrap with space reserved for the arrow.
+Click a point to select its object and open the segmentation viewer.
 
-### Tips
+### Composition By Donor
 
-- The two "Exclude zero values" checkboxes (one per panel) are independent — set them differently when you want the violin/box to include zeros but the binned scatter to exclude them, or vice-versa.
-- Point positions on both panels use seeded jitter, so the cloud doesn't shuffle when you toggle other controls.
-- Use Cell Populations mode with "Peri-Islet Proportions" to visualize the cellular microenvironment around each islet. Use "Core+Peri — Phenotype Proportions" to pool both zones into a single per-islet value (cells from core + peri divided by the matching pooled cell count or pooled annotation area).
-- Use Spatial for per-phenotype enrichment, proportion, proximity, and distance views; the retired Plot "Immune Metrics" shortcut group is not part of the reviewer UI.
+The card pools cell counts across each donor's selected objects. Choose **Region**
+(Core, Peri-islet Band or Core + Peri-islet), **Order Donors By**, and **Phenotype
+Colors** in its compact toolbar. The palette stays synchronized with Spatial and
+the cell viewer.
+
+Open **Include Phenotypes** to select populations using the same grouped checkboxes
+as Spatial. **All** and **None** apply to a group or the full list. The initial core
+selection omits the four endocrine types; the peri selection omits Exocrine; the
+combined selection omits both. Changing the region restores its defaults. An empty
+selection stays empty and gives an explicit empty plot.
+
+The y-axis is **Proportion of selected phenotypes**. Each bar totals 100% of the
+included cells; hover also reports the proportion of all original cells. The
+Panel undetected is its own category (v27; earlier releases show the four-subclass
+Unclassified family). Parent aggregates never appear beside their subclasses in the
+stack, and hidden Conflict classes are excluded.
+
+The CSV contains the included categories and matches the plotted selection.
+`cells` and `total_cells` retain the original counts; `proportion` uses the original
+denominator, while `proportion_selected` gives the plotted percentage and
+`shown_cells` gives its denominator. Original-denominator proportions need not sum
+to 100%. Details and methods are in the card's **?** help.
+
+### Macrophage Selection
+
+Under **Macrophage filtering**, check **Split by Gal3 status** to show Gal3-positive and
+Gal3-negative macrophages separately. Clear it to pool them into one macrophage category.
+The setting is shared across Plot, Trajectory, and Spatial. In grouped phenotype lists,
+the **Macrophage** checkbox selects or clears both subtypes together.
 
 ### Density terminology
 
@@ -232,15 +303,18 @@ The word *density* is reused in several places with different denominators. Each
 
 ## Trajectory Tab
 
-Visualizes one composition-derived diffusion-pseudotime ordering. For each selected
-cell-count cohort, the app uses log-normalized core plus 20 µm peri-islet cell-type
+Visualizes one composition-derived diffusion-pseudotime ordering. For the fitted cohort
+of endocrine objects with at least ten core cells, the app uses log-normalized core plus 20 µm peri-islet cell-type
 composition, a cosine 15-nearest-neighbor graph, and the ND islet nearest the ND centroid
-as the root. Production uses scanpy DPT; destiny is the explicit axis fallback when
+as the root. The implementation uses scanpy DPT; destiny is the explicit axis fallback when
 scanpy is unavailable. PAGA/ForceAtlas2 supplies the separate two-dimensional graph card.
 
 ### Layout
 
 The Trajectory tab uses a full-width layout (no sidebar). All controls are inline.
+The pseudotime and UMAP cards align, followed by the Segmentation Map in its own
+full-width row with consistent spacing. Card headings capitalize every word;
+method explanations and attribution remain in the **?** help.
 
 ### Components
 
@@ -248,22 +322,31 @@ The Trajectory tab uses a full-width layout (no sidebar). All controls are inlin
    against raw or rank-normalized diffusion pseudotime. Points can be colored by donor
    status, donor, or a retained H5AD Leiden assignment.
 
-2. **Pseudotime Strip (Dominant Status × Feature Intensity)** — A single horizontal strip below the UMAP scatter, divided into 25 pseudotime bins. Each bin encodes two variables at once:
-   - **Hue** = the *dominant* donor status in that bin, computed from per-status normalized density (count-in-bin divided by total islets for that status). Normalization corrects for cohort imbalance so dominance reflects enrichment relative to each status's pool, not raw count.
-   - **Intensity** (saturation toward white) = the bin-mean of the selected feature, robust 5–95th percentile clipped. Floor at 50% saturation so even the dimmest bin remains a clear tint, never white.
-   Hover for raw counts per status, normalized density per status, and the feature mean.
+2. **Pseudotime Status Heatmap** — Three thin aligned rows below the scatter, one for ND, Aab+ and T1D, divided into the same 25 pseudotime bins. Color strength shows each status's share of its own fitted islets in a bin. Hover a bin for its islet count, share of that status's cohort, and contribution to the bin. The rows make shifts in each status's distribution visible from left to right; pseudotime is a model ordering and does not establish disease progression.
 
 3. **Multi-Feature Heatmap** — Z-scored expression of user-selected markers along pseudotime bins. Default markers: INS, GCG, SST, CD3e, CD8a, CD68, CD45, HLADR. Blue-white-red diverging colormap, z-scores clamped to [-2.5, 2.5].
 
-**Y-axis scale on the scatter** — Marker values are **scVI-normalized expression** (bounded roughly `0–1`), aggregated as the **mean across the cells in each islet**. They are *not* raw fluorescence intensity and *not* z-scores. Values almost never reach zero because (1) the scVI output for an individual cell rarely sits at exactly 0, and (2) averaging the cells in an islet smooths out any remaining zeros. The **multi-feature heatmap** below the scatter, by contrast, IS z-scored per marker across pseudotime bins (intentional — it standardizes markers for cross-marker comparison).
+**Y-axis scale on the scatter** — The frozen v19/v20 roots export per-image marker values
+scaled as `(x − level) / (p99.9 − level)`, clipped to `[0, 1]`, then averaged over the object's
+core cells. Their measurement and level provenance is in `uniform_release.json`; these
+are not scVI values or raw fluorescence. The multi-feature heatmap separately standardizes
+each marker across pseudotime bins. The owner's acquisition restriction means CODEX INS
+intensity is not an approved quantitative between-donor hypothesis endpoint; see
+[the measurement review](ins_measurement_review_20261026.md).
 
-4. **UMAP Cards** — The audited H5AD UMAP is shown once by donor status and once by the
+4. **UMAP Cards** — The islet-level UMAP (on a uniform root, the endocrine-composition layout the
+   Spatial tab shows, for the same ten-cell objects) is shown once by donor status and once by the
    selected Y measure. These coordinates provide a fixed reference and are not the PAGA
    layout.
 
-5. **PAGA Force-Directed Layout** — A separately computed two-dimensional graph initialized
-   from PAGA and drawn with ForceAtlas2. Coordinates are unitless; interpret relative
-   neighborhood structure, not axis magnitude.
+5. **PAGA Force-Directed Layout** — Two side-by-side views of the same graph,
+   initialized from PAGA and drawn with ForceAtlas2. Each **Color By** dropdown is
+   independent: Pseudotime, Donor Status, Donor, Selected Feature or Leiden Cluster.
+   The defaults are Pseudotime on the left and Donor Status on the right. Changing
+   coloring does not refit or move the graph. Legends and color bars sit below each
+   view. Hover and click are linked to the other trajectory plots and the
+   segmentation map. The CSV records both coloring choices. Coordinates are
+   unitless; interpret relative neighborhood structure, not axis magnitude.
 
 6. **Click Interaction** — Click a pseudotime point to:
    - Highlight the selected islet
@@ -284,22 +367,22 @@ The Trajectory tab uses a full-width layout (no sidebar). All controls are inlin
   - *Cell Count* sizes points by `sqrt(total_cells)` — small islets (3-10 cells) appear as tiny dots, large islets (100+ cells) as large dots. This honestly represents measurement quality.
 - **Point transparency**: 0 (fully opaque) to 0.95 (highly transparent). Default 0.4. Moving the slider right increases transparency.
 - **Point size**: Base point size slider (0.5-5.0)
-- **Cells per islet range**: Two-ended range with a default lower bound of 10 and a
-  data-derived upper bound. This is not a display-only filter: changing either bound
-  refits pseudotime and the PAGA layout on that cohort.
+- **Fitted objects** (fixed, no control): every endocrine object with 10 or more core
+  cells, whatever its class (Islet or Cluster), following Barlow et al.'s
+  threshold. The Endocrine objects selector of the other tabs is hidden here.
 
 ### Cell-Count-Weighted Trends
 
-Trend lines are weighted by `log1p(cell count)` so that well-measured islets (many cells) drive the biological signal while noisy small islets (few cells) contribute proportionally less. This is important because 60% of islets have ≤10 cells — their aggregated expression values are inherently noisier.
-
-Hover over any point to see its cell count in the tooltip (e.g., "Cells: 3"). Small islets at unexpected positions (e.g., ND islets at high pseudotime) typically have very few cells.
+Trend lines use `log1p(cell count)` weights. Inspect the cell count in each point's tooltip;
+the current fitted cohort includes only objects with at least ten core cells. Weighting and
+the cohort definition are analytical choices, not evidence of biological progression.
 
 ### Interpretation Limits
 
 Pseudotime is an ordering of compositional similarity, not elapsed time or proof of a
-causal ND → Aab+ → T1D transition. Donor identity is a major source of variation in this
-15-donor cohort. The audit found no donor-level separation of ND and Aab+ on the legacy
-axes, so avoid presenting a clean, evenly spaced three-stage progression. Treat marker
+causal ND → Aab+ → T1D transition. Multiple objects from one donor are not independent
+donor replicates. Legacy 15-donor trajectory findings do not validate the current 20-donor
+candidate or its changed cell identities. Treat marker
 trends as exploratory and preserve the displayed cell range, engine, scale, and donor
 context in any exported interpretation.
 
@@ -326,9 +409,14 @@ Embedded OME-TIFF viewer (Avivator) for full-resolution multiplexed imaging data
 
 ## Statistics Tab
 
+**Dormant historical module:** this tab is disabled in the publication profile. The
+controls below document its implementation, not a current reviewer feature or acceptance
+of its historical analyses.
+
 Rigorous statistical analysis of the currently selected feature from the Plot sidebar. The Statistics tab **shares the Plot sidebar** — changing the feature, filters, or disease groups in the sidebar updates both Plot and Statistics simultaneously.
 
-An **"About this tab"** banner at the top summarises what the tab does, the donor cohort (N=15), and the primary test (a donor-aware mixed-effects model with donor as a random intercept). Each section heading carries a small **(?)** icon — hover it for a one-line description of that section's contents.
+An **"About this tab"** banner summarizes the module and its donor-aware mixed-effects
+model. Historical hard-coded cohort counts are not the current release inventory.
 
 The tab uses a **5-section narrative layout** that walks you through a logical analytical flow, with numbered headings and brief explanations at each step.
 
@@ -346,7 +434,7 @@ The tab uses a **5-section narrative layout** that walks you through a logical a
 
 Three equal-height cards showing the core statistical results:
 
-- **Hypothesis Testing** (left): Global test + pairwise comparisons table with Cohen's d effect sizes, 95% CIs, and BH-corrected p-values. The primary "Overall" row uses a mixed-effects model with donor as random intercept. The "Donor-level means" row averages islets within each donor (N=15) as a conservative cross-check.
+- **Hypothesis Testing** (left): Global test + pairwise comparisons table with Cohen's d effect sizes, 95% CIs, and BH-corrected p-values. The primary "Overall" row uses a mixed-effects model with donor as random intercept. The "Donor-level means" row averages islets within each donor as a conservative cross-check.
 - **Effect Size Forest Plot** (center): Visual display of pairwise Cohen's d with confidence intervals. Points colored by significance.
 - **Area Under Curve** (right): Trapezoidal AUC by disease group with percentage change relative to ND baseline.
 
@@ -355,7 +443,7 @@ Three equal-height cards showing the core statistical results:
 Stratified analysis testing whether group differences depend on islet size (effect modification):
 
 - **Stratified Tests by Islet Diameter**: Heatmap of BH-corrected q-values (ANOVA and Kendall τ) computed within each diameter bin. Identifies which size ranges drive or lack group differences. P-values are corrected across bins to control false discovery rate.
-- **Trend Analysis (Kendall τ)**: Measures correlation between disease stage (ND=0, Aab+=1, T1D=2) and the feature value within each size bin. τ > 0 means the feature increases with disease progression; τ < 0 means it decreases. Points colored by significance (red = significant, grey = NS).
+- **Trend Analysis (Kendall τ)**: Measures correlation between disease stage (ND=0, Aab+=1, T1D=2) and the feature value within each size bin. τ > 0 means the feature increases with disease progression; τ < 0 means it decreases. Points colored by significance (red = significant, gray = NS).
 - **Bin coverage rule**: The heatmap and the trend plot use the same rule — a bin is tested only if at least 2 donor-status groups each have ≥ 2 donors with finite values after filtering. Bins that fail this rule are silently omitted from both plots so the coverage stays in sync.
 
 ### Section 4: Confounders & Deeper Analysis
@@ -363,14 +451,14 @@ Stratified analysis testing whether group differences depend on islet size (effe
 Full-width **Demographics** card (H5AD only, hidden for Excel fallback):
 
 - **Donor Summary Table**: N islets (primary), N donors, age median/range, % male/female per disease group
-- **Age vs Feature** (left): Islet-level scatter plot (all ~5,214 islets) with overall linear regression line and Pearson correlation. Subtitle notes that islets are correlated within donors.
+- **Age vs Feature** (left): Scatter plot of eligible prepared islet rows after filtering, with overall linear regression line and Pearson correlation. Subtitle notes that islets are correlated within donors.
 - **Sex vs Feature** (right): Box plot of feature value by donor status, faceted by sex (Male/Female). Sex-stratified pairwise tests are **BH-corrected across all 6 contrasts** (3 pairs × 2 sexes); the subtitle reports the minimum adjusted q per sex (low-power sex × group cells, n=2-3 donors, are flagged but still corrected jointly).
 - **Autoantibody Profile** (Aab+ only, hidden when no AAb data): Per-donor table showing which AAbs are positive, total AAb count, N islets, and mean feature value. Box plot of feature by number of positive autoantibodies (1, 2, 3+) with Kruskal-Wallis test.
 - **Covariate-Adjusted Model**: Donor-level linear model adjusting for age and sex, testing whether donor status retains significance.
 
 ### Section 5: Methods Reference
 
-Dynamic text (subdued grey background) describing all statistical tests, corrections, and assumptions. Adjusts based on test type and parameters selected in Section 1.
+Dynamic text (subdued gray background) describing all statistical tests, corrections, and assumptions. Adjusts based on test type and parameters selected in Section 1.
 
 ### Using the Statistics Tab
 
@@ -386,72 +474,118 @@ Dynamic text (subdued grey background) describing all statistical tests, correct
 
 Tissue-wide spatial visualization and peri-islet microenvironment analysis. Combines single-cell tissue scatter plots with Leiden clustering and neighborhood enrichment metrics.
 
-### 3-Panel Layout
+The frozen v19/v20 roots each record 1,392 saved embedding objects from the 20-donor
+cohort. Their UMAP and Leiden use endocrine composition for objects with at least ten
+core cells; donor status colors the saved coordinates. The earlier 21-donor schema-4
+experiment and its 7,493/11,136 object counts are superseded and are not this dataset.
+Changing identities requires rebuilding these derived outputs from a coherent candidate;
+a diagnostic identity replay cannot be substituted for an assembled root.
 
-1. **Controls Sidebar** (left panel)
-   - Donor selector (15 nPOD donors with disease status labels)
-   - Color by: Phenotype (21 cell types) or Leiden cluster
-   - Leiden resolution dropdown (0.3, 0.5, 0.8, 1.0) — visible when Leiden coloring selected
-   - Region filter: All cells, Core + Peri only, or Core only
-   - **Color background cells**: Toggle to show tissue background cells in phenotype colors (dimmed) instead of grey
-   - **Phenotype filter**: Show/hide individual phenotypes with checkboxes. Use **All** / **None** links to quickly select or clear all types. Dynamically populated from the selected donor's cell types.
-   - Donor status checkboxes
-   - Phenotype and Donor Status palette selectors
-   - Download CSV button
+### Controls And Cards
 
-2. **Tissue Scatter** (center, 800px height)
-   - Full tissue-wide scatter plot of ~177K cells per donor
-   - Background: tissue cells in light grey by default, or colored by phenotype when "Color background cells" is checked
-   - Foreground: core/peri cells colored by phenotype or Leiden cluster
-   - Spatial coordinate convention: `coord_fixed()` + `scale_y_reverse()` (microscopy standard)
-   - **Zoom**: Drag to select a region, then the view zooms in. Double-click or click **Reset Zoom** to restore the full view.
-   - Uses ggplot2 `renderPlot` (not plotly) for performance at >100K points
+**Donor For Tissue And Immune Gradient** is always visible above the collapsed
+Data and View controls. It selects the donor in **Tissue Scatter Plot** and the
+dotted donor line in **Cell Distribution Around Islets**. It does not limit every
+card to that donor: other cohort summaries retain their own donor-status controls.
 
-3. **Leiden Panel** (right)
-   - UMAP scatter of 5,214 islets colored by selected Leiden resolution
-   - Stacked bar chart of mean phenotype composition per cluster
-   - UMAP shows disease-stage separation (uses raw marker PCA visualization coordinates)
-   - Hidden with message when Leiden data unavailable in H5AD
+Open **Data Controls** to choose endocrine object classes, donor statuses, Leiden
+resolution, tissue region and phenotype checkboxes. Open **View Controls** to set
+tissue coloring, background-cell coloring and the phenotype or donor-status palette.
+The **Macrophage filtering** control works as described above.
+
+- **Tissue Scatter Plot** draws the selected donor's cells with equal physical
+  scaling on x and y and the microscopy y-axis reversed. The map uses the available
+  card width. Its legend wraps into multiple columns below the map; the plot's
+  height adapts to tissue shape and legend size. Drag to zoom, then double-click or
+  use **Reset Zoom** to restore the whole section. CSV and PNG downloads stay below.
+- **Leiden Clusters** switches among mean phenotype composition, donor-status
+  composition and donor composition of each cluster. The endocrine bars restate
+  the proportions used to build these clusters. Counts above the bars give the
+  number of donors represented.
+- **Islet-Level UMAPs** shows the same saved coordinates twice, with independent
+  **Color By** menus. Defaults are Leiden Cluster and peri-islet immune proportion.
+  Donor demographics, clinical values and object measures provide other colorings.
+  Legends and color bars sit below the plots. Hover and click link both views and
+  open the selected object's segmentation map.
+
+The saved layout uses endocrine composition for objects with at least ten core
+cells; smaller objects have no point or cluster. Color patterns are descriptive
+and do not establish disease progression or classification accuracy.
 
 ### Data Sources
 
-- **Tissue CSVs**: `data/donors/{imageid}.csv` (15 files, ~78 MB total). Columns: X/Y centroids (μm), phenotype, cell_region (core/peri/tissue), islet_name.
+- **Donor cell tables**: the selected source root's `donors/{imageid}.csv`, or their manifest-backed production Parquets. Columns include X/Y centroids (μm), phenotype, cell_region (core/peri/tissue), and islet_name. The frozen v19/v20 roots contain 20 donors.
 - **Leiden clustering**: Stored in `islet_explorer.h5ad` .obs as `leiden_0.3`, `leiden_0.5`, `leiden_0.8`, `leiden_1.0` + UMAP coords `leiden_umap_1`, `leiden_umap_2`.
-- **Neighborhood metrics**: ~100 columns merged into H5AD .obs (peri-islet composition, per-phenotype enrichment z-scores and distances, plus aggregate immune metrics).
+- **Neighborhood metrics**: the selected root's per-object core/peri composition, enrichment and distance artifacts. Available fields and denominators follow that root and its manifest.
 
 ### Neighborhood Analysis Cards
 
-Below the tissue scatter and Leiden panel, three interactive analysis sections visualize per-phenotype peri-islet neighborhood metrics. The cards expose the 12 retained reviewer-facing phenotypes through dynamic choices rather than the previous hand-curated immune-only lists. Cards only appear when neighborhood data is available in the H5AD (not in Excel fallback mode).
+Rebuilt on 2026-10-20 after an owner review that asked each card to answer its own question. Every value is
+donor-level: each donor counts once, whatever its number of objects. The cards use the donor statuses and endocrine
+objects selected in the tab's Data controls (the immune gradient reads per-cell data, so the object selection does
+not apply to it). The section's own control panels and outlier controls were removed; each card carries its own
+selector. Cards only appear when neighborhood data is available in the H5AD.
 
-**Global Controls** (toolbar above the cards):
-- **Min cells/islet**: Filter out small islets with few cells (default: 1, i.e., no filter). Higher values (e.g., 50) reduce noise from poorly-measured islets and decrease NA rates in distance metrics.
-- **Point size** and **Opacity**: Adjust scatter plot visualization across all cards.
-- **Islet count**: Shows how many islets pass the current filters.
+**Insulitis prevalence**: each donor's proportion of objects with at least the chosen number of immune cells (every
+immune label, subtyped or not) in the core and the 20 µm band; default 15, after nPOD's 15 CD45+ cells. Bars are
+donor means ± SEM with each donor as a point, and a Kruskal-Wallis p on the donor proportions. Small objects rarely reach
+the threshold, so uncheck Cluster to count Islets only. On v7, Islets only: donor medians ND 0, Aab+ 0.074, T1D
+0.185 (p = 0.01).
 
-**Card A: Peri-Islet Phenotype Enrichment**
-- **Left** (`Phenotype (peri enrichment z)` dropdown): Bar chart of donor-level mean/median enrichment z-score across disease stages for the selected phenotype. Shows Kruskal-Wallis p-value. Donor points overlay with summary bars (mean ± SEM or median ± IQR). Outlier exclusion follows the global toggle (Tukey 1.5×IQR per donor status, zero-aware). A **"Show excluded-outlier table"** checkbox next to the phenotype selector reveals the list of excluded islets directly below the bar chart.
-- **Right** (`Phenotype (peri vs core)` dropdown): Scatter of peri-zone proportion vs core proportion for the selected phenotype, with dashed y=x diagonal. Sqrt-scale toggle and per-status trend-line option. Points above the line have higher core proportion than peri.
-- *Interpretation*: Pick any phenotype (Macrophage, CD8a Tcell, Beta cell, Endothelial, etc.) to see its peri-zone enrichment trajectory across ND→Aab+→T1D.
+**Immune cells and beta-cell content**: for each donor, the mean immune proportion of the band around its objects that
+still have beta cells and around its insulin-deficient objects (beta cells under the chosen proportion of the core's
+endocrine cells, default 10%), joined by a line. On v7 Islets, in every T1D donor with both kinds the band around
+islets with beta cells holds more immune cells (0.17–0.27) than around insulin-deficient islets (0.05–0.13).
 
-**Card B: Phenotype Composition & Enrichment**
-- **Left**: Grouped bar chart spanning the 12 retained reviewer-facing phenotypes × 3 disease stages. Toggle median/mean summary; `Clip extreme z > 5` is a **display saturation** that caps the visible axis so the chart isn't dominated by a few hugely enriched phenotypes — it is NOT outlier exclusion (see [Outlier Handling](#outlier-handling) for the actual rule). Error bars show IQR (median) or SEM (mean).
-- **Right**: Heatmap — phenotypes (columns) × disease stages (rows). Numeric values annotated on each cell.
-- **Region toggle**: Switch between:
-  - *Peri-islet (enrichment z)*: Poisson z-scores comparing peri-islet vs tissue-wide. Diverging colorscale (blue = depleted, red = enriched). Default.
-  - *Core (proportion)*: Raw cell type proportions in islet core. Sequential colorscale (white → red).
-  - *Peri-islet (proportion)*: Raw cell type proportions in peri-islet zone. Sequential colorscale.
-- *Interpretation*: z > 0 means that phenotype is enriched near islets relative to the tissue-wide proportion. Useful for spotting structural changes (Endothelial, Lymphatic, Neural) alongside immune infiltration.
+**Immune gradient around islets**: for each donor and distance bin from the nearest endocrine object's border
+(Core, 0–20 … 200–400, >400 µm), the chosen immune cells' proportion of all cells there divided by the donor's own tissue
+proportion (its cells outside every endocrine object and band). 1 is the donor's tissue level. Lines are the donor median
+per status with the IQR. Dividing by the donor's own tissue separates gathering at islets from a donor having more
+immune cells everywhere. The donor chosen in **Donor For Tissue And Immune Gradient** is drawn as a dotted line over
+the medians; hover gives its cell counts, and a point resting on fewer than 20 of the chosen cells is faded.
 
-**Card C: Phenotype Proximity to Islet**
-- **Left** (`Distance to nearest` dropdown): Box plot of minimum distance (μm) from islet core centroid to nearest peri-zone cells of the selected phenotype. Includes "Immune (all)" aggregate plus every individual phenotype with `min_dist_*` data. Shows non-NA counts per group. Outlier exclusion follows the global toggle (z > 3 per donor status applied to `log(1 + distance)`); excluded points still render as faint × markers. A **"Show excluded-outlier table"** checkbox next to the metric selector lists the excluded islets (Case ID, distance, z-score) below the box plot. See [Outlier Handling](#outlier-handling).
-- **Right** (`Phenotype` dropdown): KDE of signed distance from islet boundary for individual cells of the selected phenotype. Negative = inside islet (core), positive = outside (peri-islet). Dashed line at zero marks the boundary.
-- *Interpretation*: NA values in the box plot indicate islets with zero cells of that phenotype in the peri-islet zone (biological, not a data error — common for rare phenotypes like CD4 Tcell, B cell). Increase the min cells/islet filter to reduce NAs.
+**Phenotype composition & enrichment**: every immune phenotype at once (CD8a and CD4 T cells, B cells,
+macrophages; the endocrine and exocrine classes are left out since 2026-10-20). Left, the status summary (median and IQR,
+or mean and SEM, of donor means), with one point per donor; right, one row per donor grouped by status, so the spread
+behind each bar shows.
+- *Region*: Peri-islet enrichment z (diverging colors), Core proportion, Peri-islet proportion.
+- *Baseline* (enrichment z only): **Cohort** compares each band with the phenotype's proportion of all analyzed cells in
+  the cohort, so it measures how many are near islets, and a donor with more of a cell type everywhere scores high.
+  **Own tissue** compares each band with the donor's own tissue proportion, so it measures gathering at islets. On v7
+  the cohort-baseline donor means rank-correlate 0.80–0.91 with the donors' tissue proportions.
+- *Axis range* fits 99% of donor values or shows every donor value on the bar chart. Off-scale donor means are
+  marked with open triangles; hover shows their true values. Every finite object value contributes to its donor
+  mean, and the heatmap and CSV retain the full values regardless of the axis setting.
+
+**Distance-to-islet profile**: the per-cell view of every cell's signed distance to the nearest islet border across
+the tissue (symlog axis), as density curves or composition bars, by immune phenotype or by marker positivity (all 31
+panel markers from data root v8, each measured in every donor; positive = 0.10 or above on the cohort marker scale).
+Both views stop 200 µm outside the border (composition bars 5 µm wide, density in
+160 symlog bins), with a dotted line at the 20 µm band edge. In composition bars the Proportion y-axis is the
+proportion of all cells at that distance that are of the phenotype or positive for the marker; each phenotype or
+marker has its own row and y-axis, and its ND, Aab+ and T1D columns use that one scale, so a rare marker is not
+dwarfed by a common one. Until 2026-10-20 the bars divided by the status's total cells, so they followed how many
+cells lay at each distance. Every analyzed cell counts, including those without a cell subtype. **Distance to** (data root v9):
+*Nearest Islet* (the default) measures each cell to the nearest Islet's border; *Nearest Islet or Cluster* also counts
+Clusters, which are small and scattered through the tissue, so most cells beyond 20 µm are then measured to a Cluster
+and the profile around Islets blurs (T1D CD3e+ cells at 0–5 µm: 6.1% to the nearest Islet, 5.0% to any object).
+Beyond about 30 µm the proportions mostly level off at the tissue level, with a slow fall for immune markers over
+hundreds of µm. Every cell
+counts once, so donors with more cells weigh more; the immune gradient is the donor-fair version. Its former
+donor-averaged KDE view was removed: its table holds only core and band cells, so it stopped at 20 µm.
+
+*Removed on 2026-10-20*: Peri enrichment by status (one column of the composition card), Peri vs core proportion
+(immune cells almost never lie in the core and endocrine cells almost never in the band, so the points sat on one
+axis), and Distance to nearest cell (measured from the core's center, so it tracked object radius, rank correlation
+0.78–0.86; its T1D difference disappeared once radius was subtracted).
 
 ### Data Coverage
 
-- All 5,214 islets have peri-islet data (100% coverage)
-- Donor 6533 has 191 islets (fully integrated after Parent annotation fix)
-- Biological validation: T1D immune_frac_peri > Aab+ > ND (immune infiltration increases with disease progression)
+- Coverage is determined by the selected root, matching UUID/object mappings and the
+  displayed filters. Use the manifest and exported row counts rather than historical
+  5,214-row totals or old donor-specific counts.
+- A disease-group ordering in a plot is an observation, not a validation of typing,
+  segmentation or a disease-progression claim.
 
 ---
 
@@ -461,10 +595,10 @@ Click any islet data point in the Plot or Trajectory tab to inspect individual c
 
 ### How It Works
 
-1. Click a point in the scatter/UMAP plot
+1. Click a point in the scatter or UMAP (Trajectory), or in either plot on the Plot tab. Hovering a point first rings the same object in the tab's other plots; **Clear selection** releases a selected object.
 2. A segmentation panel appears below the plot with the title showing the islet name and donor info (case ID, disease status, age, sex)
 
-> **macOS note (fixed Jun 2026):** clicking a point previously did nothing on macOS. Drill-down now works on all platforms via a native-click handler. Tip: on the Plot tab, enable **Show individual points** so there are per-islet points to click — aggregated summary points are not clickable.
+> **macOS note (fixed Jun 2026):** clicking a point previously did nothing on macOS. Drill-down now works on all platforms via a native-click handler. Tip: on the Plot tab, keep **Show individual points** on (the default) so there are per-islet points to click — aggregated summary points are not clickable.
 
 ### Panel Layout
 
@@ -474,7 +608,7 @@ Click any islet data point in the Plot or Trajectory tab to inspect individual c
 
 ### Single Cells View
 
-- **Color by**: Phenotype (21 categorical colors) or any of 31 protein markers (viridis inferno continuous scale)
+- **Color by**: the root's phenotype labels or available protein markers (viridis inferno continuous scale)
 - **Show peri-islet**: Toggle checkbox to include/exclude cells from the 20 μm expansion zone
   - Core cells: filled circles
   - Peri-islet cells: open circles (shape 1)
@@ -483,21 +617,27 @@ Click any islet data point in the Plot or Trajectory tab to inspect individual c
 
 ### Data Source
 
-Per-islet cell CSVs in `data/cells/` (5,214 files, ~203 MB total). Each file contains:
+Source-root `cells/` files and the corresponding production spatial tables provide the
+selected object's cells. Their inventory is release-specific. Fields include:
 - X/Y centroid coordinates (μm, converted to pixel space for GeoJSON overlay)
-- Phenotype label (1 of 21 types)
+- Phenotype label from the frozen identity table
 - Region (core or peri-islet)
 - Cell/Nucleus area
 - 31 protein marker expression values
 
 ### Availability
 
-- All 5,214 islets have cell data
+- Availability for a selected row depends on its identifier mapping and the released
+  cell/geometry artifacts; no fixed historical CSV count establishes completeness.
 - If cell data is unavailable for a clicked islet, the panel shows "Boundaries" mode with a message
 
 ---
 
 ## AI Assistant
+
+**Dormant development module:** AI is disabled in the publication profile and production
+has no AI API credential. The following is historical local-module documentation, not a
+current reviewer capability or authorization to send scientific data to an AI service.
 
 An embedded AI chat panel powered by the University of Florida Navigator AI Toolkit. Ask questions about your data, plots, statistics, or troubleshooting steps.
 
@@ -537,6 +677,6 @@ If credentials are missing, the chat panel displays a configuration message inst
 Rebuilding the app data, the full data lineage, deployment/operations, and troubleshooting (data loading, pipeline, deployment, the AI assistant, and the macOS drill-down/Viewer fixes) now live in the **[Administration & Operations Guide](admin_guide.md)**.
 
 Quick pointers:
-- **Rebuild app data**: `conda activate scvi-env`, then run the pipeline scripts (`reaggregate_islets.py` → `compute_neighborhood_metrics.py` → `extract_per_islet_cells.py` → `extract_per_donor_tissue.py` → `build_h5ad_for_app.py`). Produces `data/islet_explorer.h5ad`. Details in the admin guide.
+- **Rebuild app data**: follow the [workflow user guide](workflow_user_guide.md) and selected component provenance. A structure-only update binds its baseline calibration and runs the automatic invariance audit. The old `reaggregate_islets.py` chain is historical compatibility processing, not the current uniform workflow.
 - **Local development**: `cd app/shiny_app && Rscript -e 'shiny::runApp(".", port = 7777)'`.
 - **App won't load, missing filters, blank panels, or browser-specific issues**: see the admin guide's [Troubleshooting](admin_guide.md#troubleshooting) section.

@@ -4,9 +4,53 @@
 
 # ---------- UI ----------
 
+# The tabs, built once: tabsetPanel() returns the tab list (an <ul>, children[[1]]) and the tab content
+# (children[[2]]); the page puts the list in the header row and the content under it (2026-10-26).
+app_tabset <- tabsetPanel(id = "tabs",
+  tabPanel("Plot",
+    fluidRow(
+      plot_main_ui("plot", extra_panel = if (AI_ENABLED) column(2, ai_assistant_ui("ai")) else NULL)
+    )
+  ),
+  tabPanel("Trajectory",
+    trajectory_ui("traj")
+  ),
+  # Hidden unless SHOW_STATISTICS_TAB=1 (see 00_globals.R).
+  # tabsetPanel drops NULL entries, so this mounts nothing when off.
+  if (SHOW_STATISTICS_TAB) {
+    tabPanel("Statistics",
+      statistics_ui("stats")
+    )
+  },
+  tabPanel("Spatial",
+    spatial_ui("spatial")
+  ),
+  # Hidden unless SHOW_INFLAMMATION_TAB=1 (see 00_globals.R).
+  # tabsetPanel drops NULL entries, so this mounts nothing when off.
+  if (SHOW_INFLAMMATION_TAB) {
+    tabPanel("Inflammation",
+      inflammation_ui("inflam")
+    )
+  },
+  # The Viewer is the last tab (owner, 2026-10-21).
+  tabPanel("Viewer",
+    viewer_ui("viewer")
+  )
+)
+
 ui <- fluidPage(
+  title = "Islet Explorer",
+  lang = "en",
   useShinyjs(),
   tags$head(
+    # Color theme: dark by default (VS Code Dark Modern), light on request; chosen before first paint from the
+    # reviewer's last choice so the page never flashes the other theme. See www/islet-theme.css.
+    tags$script(HTML("(function(){var t='dark';try{var s=window.localStorage.getItem('islet-theme');",
+                     "if(s==='light'||s==='dark')t=s;}catch(e){}document.documentElement.setAttribute('data-theme',t);})();")),
+    tags$style(HTML(CONTROL_PANEL_CSS)),
+    tags$script(src = islet_asset("card-help.js")),
+    tags$script(src = islet_asset("phenotype-groups.js")),
+    tags$script(src = islet_asset("sticky-layout.js")),
     # Favicons for browser tab, bookmarks, and mobile pinning. Browsers pick
     # the most appropriate sized PNG based on context; the ICO is the legacy
     # default location for tools that hard-fetch /favicon.ico. Apple touch
@@ -44,6 +88,32 @@ ui <- fluidPage(
       padding-top: 0;
       min-width: 1200px;
       overflow-x: auto;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: 12px;
+      top: -80px;
+      z-index: 10000;
+      padding: 10px 14px;
+      background: #ffffff;
+      color: #1e3a72;
+      border: 3px solid #1e3a72;
+      border-radius: 4px;
+      font-weight: 700;
+    }
+
+    .skip-link:focus {
+      top: 12px;
+    }
+
+    a:focus-visible,
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 3px solid #ffbf47 !important;
+      outline-offset: 2px !important;
     }
 
     .container-fluid {
@@ -128,7 +198,7 @@ ui <- fluidPage(
     }
 
     .sidebar .btn {
-      background: linear-gradient(145deg, #66b3ff 0%, #4da6ff 100%);
+      background: linear-gradient(145deg, #1d70b8 0%, #1261a0 100%);
       border: none;
       border-radius: 6px;
       color: white;
@@ -136,7 +206,7 @@ ui <- fluidPage(
     }
 
     .sidebar .btn:hover {
-      background: linear-gradient(145deg, #4da6ff 0%, #3399ff 100%);
+      background: linear-gradient(145deg, #1261a0 0%, #0b4778 100%);
       transform: translateY(-1px);
     }
 
@@ -210,6 +280,22 @@ ui <- fluidPage(
     .irs--shiny .irs-handle {
       background: #2c5aa0;
       border: 3px solid #ffffff;
+    }
+
+    /* Keep the slider's small white value labels readable. */
+    .irs--shiny .irs-from,
+    .irs--shiny .irs-to,
+    .irs--shiny .irs-single {
+      background: #2c5aa0;
+    }
+    .irs--shiny .irs-from:before,
+    .irs--shiny .irs-to:before,
+    .irs--shiny .irs-single:before {
+      border-top-color: #2c5aa0;
+    }
+    [id^='spatial-'][id$='_pheno_hint'] strong,
+    [id^='spatial-show_phenotype_rules_inline'] .action-label {
+      color: #315f8b !important;
     }
 
     /* Help text styling */
@@ -300,10 +386,13 @@ ui <- fluidPage(
        The modebar (top-right hover controls) sits in the same vertical band
        as the centered chart title, overlapping it on hover. Reserve a 28px
        strip above each plotly figure so the modebar lives above the title.
-       Applies to every plot_ly + ggplotly fig in the app. */
-    .js-plotly-plot,
+       Applies to every plot_ly + ggplotly fig in the app. A margin, not padding
+       (2026-10-19): plotly draws at the widget's full height, so padding pushed
+       every figure 28px past the bottom of its box, onto whatever came next (the
+       Spatial Cluster Composition heading). A widget that fills its parent
+       takes height calc(100% - 28px). */
     .html-widget.plotly {
-      padding-top: 28px;
+      margin-top: 28px;
     }
     .js-plotly-plot .plotly .modebar {
       top: -28px !important;
@@ -333,30 +422,38 @@ ui <- fluidPage(
       margin-top: 20px;
     }
   "))),
-  uiOutput("theme_css"),
+  # Loaded after the app's own styles so its dark overrides win.
+  tags$head(tags$link(rel = "stylesheet", href = islet_asset("islet-theme.css")),
+            tags$script(src = islet_asset("islet-theme.js"))),
   tags$script(HTML("
     $(document).on('shiny:connected', function() {
-      function adjustLayout() {
-        var activeTab = $('#tabs li.active a').text().trim();
-        var sidebar = $('.equal-height-panel').first();
-        var mainPanel = $('.main-content-panel');
+      function markDecorativeIcons() {
+        // These buttons already have text labels. Some Shiny/fontawesome
+        // versions also label their presentation-only icons, which is invalid
+        // ARIA and duplicates the button name in assistive technology.
+        $('.shiny-download-link i[aria-label], .action-button i[aria-label]')
+          .removeAttr('aria-label').attr('aria-hidden', 'true');
+      }
+      markDecorativeIcons();
+      $(document).on('shiny:bound shiny:value', function() {
+        window.requestAnimationFrame(markDecorativeIcons);
+      });
 
-        // Show sidebar on Plot and Statistics tabs, hide on others
-        if (activeTab === 'Plot' || activeTab === 'Statistics') {
-          sidebar.show();
-          mainPanel.css({
-            'width': '88.33333333%',
-            'max-width': '88.33333333%',
-            'flex': '0 0 88.33333333%'
-          });
-        } else {
-          sidebar.hide();
-          mainPanel.css({
-            'width': '100%',
-            'max-width': '100%',
-            'flex': '0 0 100%'
-          });
-        }
+      function updateTabAccessibility() {
+        $('#tabs > li > a').each(function() {
+          var active = $(this).parent().hasClass('active');
+          $(this).attr({ 'aria-selected': String(active), tabindex: active ? '0' : '-1' });
+        });
+      }
+
+      // Shiny supplies keyboard tab navigation. Keep its selected-state
+      // semantics and a single Tab stop synchronized after activation.
+      updateTabAccessibility();
+
+      // Every tab's controls now sit in its own Data / View panels (2026-10-17), so the
+      // main panel always takes the full width.
+      function adjustLayout() {
+        $('.main-content-panel').css({'width': '100%', 'max-width': '100%', 'flex': '0 0 100%'});
       }
 
       // Adjust on initial load
@@ -365,61 +462,84 @@ ui <- fluidPage(
       // Adjust when tabs change
       $('a[data-toggle=\"tab\"]').on('shown.bs.tab', function() {
         adjustLayout();
+        updateTabAccessibility();
       });
     });
   ")),
+  tags$a(class = "skip-link", href = "#main-content", "Skip to main content"),
+  tags$h1(class = "sr-only", "Islet Explorer"),
   fluidRow(class = "equal-height-row",
-    # Left Sidebar Panel (Plot controls, hidden on other tabs via JS)
-    column(width = 1.4, class = "equal-height-panel",
-      # 'Statistics' stays in this condition while that tab is hidden: with no
-      # such tab mounted `input.tabs` can never take that value, so the branch is
-      # inert, and keeping it means SHOW_STATISTICS_TAB=1 needs no second edit.
-      conditionalPanel(
-        condition = "input.tabs == 'Plot' || input.tabs == 'Statistics'",
-        plot_sidebar_ui("plot")
-      )
-    ),
-    # Main Panel
-    column(width = 10.6, class = "equal-height-panel main-content-panel",
-      tabsetPanel(id = "tabs",
-        tabPanel("Plot",
-          fluidRow(
-            plot_main_ui("plot", extra_panel = if (AI_ENABLED) column(2, ai_assistant_ui("ai")) else NULL)
-          )
-        ),
-        tabPanel("Trajectory",
-          trajectory_ui("traj")
-        ),
-        tabPanel("Viewer",
-          viewer_ui("viewer")
-        ),
-        # Hidden unless SHOW_STATISTICS_TAB=1 (see 00_globals.R).
-        # tabsetPanel drops NULL entries, so this mounts nothing when off.
-        if (SHOW_STATISTICS_TAB) {
-          tabPanel("Statistics",
-            statistics_ui("stats")
-          )
-        },
-        tabPanel("Spatial",
-          spatial_ui("spatial")
-        ),
-        # Hidden unless SHOW_INFLAMMATION_TAB=1 (see 00_globals.R).
-        # tabsetPanel drops NULL entries, so this mounts nothing when off.
-        if (SHOW_INFLAMMATION_TAB) {
-          tabPanel("Inflammation",
-            inflammation_ui("inflam")
-          )
-        }
-      )
+    # Main Panel. The Plot tab's controls moved from a left sidebar into its own Data / View panels
+    # (2026-10-17); the hidden Statistics tab reads them from there.
+    column(width = 12, class = "equal-height-panel main-content-panel",
+      id = "main-content", role = "main", tabindex = "-1",
+      # Theme switch (www/islet-theme.js) and the hidden text input that carries the theme to the server as
+      # input$app_theme; its value is set from the page theme before Shiny binds it, so plots draw once.
+      # Keep the existing prism mark and render the title as accessible text. The tabs share the header row,
+      # and each tab's controls begin directly below it.
+      div(class = "app-header",
+        div(class = "brand-lockup", role = "img", `aria-label` = "Panc Floyd's Islet Explorer",
+          div(class = "brand-mark", `aria-hidden` = "true",
+            tags$img(src = islet_asset("logo-header-light.png"), class = "brand-logo brand-logo-light", alt = ""),
+            tags$img(src = islet_asset("logo-header-dark.png"), class = "brand-logo brand-logo-dark", alt = "")),
+          div(class = "brand-name", `aria-hidden` = "true",
+            span(class = "brand-name-line", "Panc Floyd's"),
+            span(class = "brand-name-line", "Islet Explorer"))),
+        app_tabset$children[[1]],
+        tags$button(id = "theme_toggle", type = "button", class = "theme-toggle", "Light theme")),
+      tags$input(id = "app_theme", type = "text", value = "dark", style = "display: none;",
+                 `aria-hidden` = "true", tabindex = "-1"),
+      tags$script(HTML("document.getElementById('app_theme').value =",
+                       " document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';")),
+      div(class = "tabbable", app_tabset$children[[2]])
     )
+  ),
+  tags$footer(
+    class = "app-footer", role = "contentinfo",
+    style = "padding: 10px 0 0; text-align: right;",
+    tags$a(href = "https://accessibility.ufl.edu/", "UF Accessibility")
   )
 )
+
+# Rendered outputs cached across sessions (Plan A Level 2, B3: bindCache() on the Plot cards, the composition card
+# and the Spatial tissue scatter). One R process serves every reviewer, so a figure of the same complete input set
+# is built once; in memory, least recently used first out, bounded per process.
+shinyOptions(cache = cachem::cache_mem(max_size = 256 * 1024^2))
 
 # ---------- Server ----------
 
 # Load and prepare the immutable summaries once per R worker, not once per
 # browser session. In production this call also enforces the release manifest.
-.shared_prepared_data <- load_shared_prepared_data()
+.shared_prepared_data <- tryCatch(
+  load_shared_prepared_data(),
+  error = function(e) {
+    islet_log_event("release_data_validation_failed")
+    stop("Application data validation failed.", call. = FALSE)
+  }
+)
+
+# Warm the per-process trajectory caches. The scanpy diffusion pseudotime (about 12 s) and the PAGA
+# layout (about 5 s) of the default cohort are computed once per R process; until now the first
+# reviewer to open the Trajectory tab after each activation paid for them (performance baseline,
+# 2026-10-24). Computed here, before the first session, they fall inside the unit's start period,
+# which its health check hides. On by default in production; ISLET_WARM_TRAJECTORY=1|0 overrides
+# it (local development restarts faster without it).
+.warm_trajectory_default <- if (identical(tolower(Sys.getenv("ISLET_RUNTIME_MODE", "development")),
+                                          "production")) "1" else "0"
+if (identical(Sys.getenv("ISLET_WARM_TRAJECTORY", .warm_trajectory_default), "1")) {
+  .warm_trajectory_ok <- tryCatch({
+    # The trajectory H5AD is read once per process too (islet_read_h5ad_shared); the first session
+    # otherwise waits for it as well.
+    .warm_h5ad <- data_path("adata_ins_root.h5ad")
+    if (file.exists(.warm_h5ad)) invisible(islet_read_h5ad_shared(.warm_h5ad))
+    # The process's first PNG draw builds the font cache; one small text draw here moves it before the health
+    # check (islet_warm_png(), 00_globals.R).
+    islet_warm_png()
+    !is.null(compute_scanpy_pseudotime(TRAJ_MIN_CELLS, Inf)) &&
+      !is.null(paga_result(TRAJ_MIN_CELLS, Inf))
+  }, error = function(e) FALSE)
+  islet_log_event(if (isTRUE(.warm_trajectory_ok)) "trajectory_warm_ok" else "trajectory_warm_failed")
+}
 
 server <- function(input, output, session) {
 
@@ -429,17 +549,31 @@ server <- function(input, output, session) {
 
   # Immutable process-wide object; reactive() preserves the existing module
   # interface without repeating I/O or prep_data() for each reviewer.
-  prepared <- reactive(.shared_prepared_data)
-
-  # ---- Theme CSS (light/dark toggle, if theme_bg input exists) ----
-  output$theme_css <- renderUI({
-    if (!is.null(input$theme_bg) && input$theme_bg == "Dark") {
-      tags$style(HTML("body { background-color: #000000; color: #e6e6e6; }
-                       .well { background-color: #111111; }"))
-    } else {
-      tags$style(HTML("body { background-color: #ffffff; color: #111111; }"))
+  # The app-wide endocrine-object selection (owner A5): Islet, EndocrineCluster (Singles are counted, not analyzed,
+  # since 2026-10-18). Every tab but Trajectory reads prepared(), so filtering it here is the one place the
+  # selection applies; the Trajectory tab uses its own minimum total core cell count.
+  # The selector sits in the Data controls of the Plot tab (object_classes) and the Spatial tab
+  # (spatial_object_classes); either one sets the selection and the other follows it.
+  object_classes <- reactiveVal(unname(OBJECT_CLASSES))
+  sync_object_classes <- function(value, other) {
+    value <- as.character(value %||% character(0))
+    if (!setequal(value, object_classes())) {
+      object_classes(value)
+      updateCheckboxGroupInput(session, other, selected = value)
     }
-  })
+  }
+  observeEvent(input$object_classes, sync_object_classes(input$object_classes, "spatial_object_classes"),
+               ignoreNULL = FALSE, ignoreInit = TRUE)
+  observeEvent(input$spatial_object_classes, sync_object_classes(input$spatial_object_classes, "object_classes"),
+               ignoreNULL = FALSE, ignoreInit = TRUE)
+  # How macrophages are split (owner, 2026-10-27): the markers checked in any macrophage marker checkbox group
+  # (Plot and Trajectory Data controls, every grouped phenotype list's Macrophage heading); one app-wide setting.
+  macrophage_markers <- reactiveVal("LGALS3")
+  prepared <- reactive(collapse_prepared_macrophages(
+    filter_prepared_by_object_class(.shared_prepared_data, object_classes()), macrophage_markers()))
+  # The Trajectory tab fits eligible objects of both classes, so it reads the
+  # unfiltered data (its merge of diameters and Leiden clusters would otherwise lose the unselected class).
+  prepared_all <- reactive(.shared_prepared_data)
 
   # ---- Module servers ----
 
@@ -447,22 +581,21 @@ server <- function(input, output, session) {
   active_tab <- reactive(input$tabs)
 
   # Active phenotype palette (global, consumed by root renders + spatial module)
-  # Two non-namespaced inputs update this: spatial_palette (Spatial tab) and drilldown_palette (drill-down panel)
+  # All phenotype plots share one palette, including the donor composition card.
   palette_name <- reactiveVal("High Contrast")
-
-  observeEvent(input$spatial_palette, {
-    if (!identical(input$spatial_palette, palette_name())) {
-      palette_name(input$spatial_palette)
-      updateSelectInput(session, "drilldown_palette", selected = input$spatial_palette)
-    }
-  }, ignoreInit = TRUE)
-
-  observeEvent(input$drilldown_palette, {
-    if (!identical(input$drilldown_palette, palette_name())) {
-      palette_name(input$drilldown_palette)
-      updateSelectInput(session, "spatial_palette", selected = input$drilldown_palette)
-    }
-  }, ignoreInit = TRUE)
+  phenotype_palette_inputs <- c("spatial_palette", "drilldown_palette", "composition_palette")
+  for (palette_input in phenotype_palette_inputs) local({
+    id <- palette_input
+    observeEvent(input[[id]], {
+      value <- input[[id]]
+      if (length(value) == 1L && value %in% names(PHENOTYPE_PALETTES) &&
+          !identical(value, palette_name())) {
+        palette_name(value)
+        for (other in setdiff(phenotype_palette_inputs, id))
+          updateSelectInput(session, other, selected = value)
+      }
+    }, ignoreInit = TRUE)
+  })
 
   active_palette <- reactive({
     get_phenotype_palette(palette_name())
@@ -501,58 +634,29 @@ server <- function(input, output, session) {
     get_donor_color_palette(donor_palette_name())
   })
 
-  # Global outlier filter (synced across Plot sidebar, Trajectory, Spatial).
-  # Defaults to FALSE so the raw distribution renders out of the box; users
-  # opt in via the checkbox when they want to exclude tails from trends and
-  # tests. The three non-namespaced inputs `sidebar_remove_outliers`,
-  # `spatial_remove_outliers` mirrors this reactive (the Trajectory tab no longer
-  # exposes an outlier control, so it is not in the sync set);
-  # observers keep them in sync. Modules read `remove_outliers_global()` and
-  # the threshold reactive `outlier_z_global()` directly.
+  # Global outlier filter. Its controls (the Plot tab's Exclude outliers box, z-threshold slider and outlier table)
+  # are not rendered since 2026-10-26 (owner: "remove the outlier removal function from the app ... make sure all
+  # data is shown by default"), so these reactives stay at their defaults, off and z 3, and every object is shown;
+  # the observers below never fire without the inputs. The Spatial tab's copy went with the outlier box plots it
+  # drove (owner review, 2026-10-20), and the Trajectory tab exposes none. Modules and the hidden Statistics tab
+  # still read `remove_outliers_global()` and `outlier_z_global()`, so nothing downstream changed.
   remove_outliers_rv <- reactiveVal(FALSE)
 
   observeEvent(input$sidebar_remove_outliers, {
-    if (!identical(input$sidebar_remove_outliers, remove_outliers_rv())) {
-      remove_outliers_rv(isTRUE(input$sidebar_remove_outliers))
-      updateCheckboxInput(session, "spatial_remove_outliers", value = isTRUE(input$sidebar_remove_outliers))
-    }
-  }, ignoreInit = TRUE)
-
-
-  observeEvent(input$spatial_remove_outliers, {
-    if (!identical(input$spatial_remove_outliers, remove_outliers_rv())) {
-      remove_outliers_rv(isTRUE(input$spatial_remove_outliers))
-      updateCheckboxInput(session, "sidebar_remove_outliers", value = isTRUE(input$spatial_remove_outliers))
-    }
+    remove_outliers_rv(isTRUE(input$sidebar_remove_outliers))
   }, ignoreInit = TRUE)
 
   remove_outliers_global <- reactive({
     isTRUE(remove_outliers_rv())
   })
 
-  # Global outlier z-threshold slider (synced across Plot / Trajectory /
-  # Spatial). Default 3.0 (legacy behavior). Range 0.5–10, step 0.5. Feeds
-  # `flag_outliers(threshold = …)` for every z-score site. Spatial Card A's
-  # IQR rule (1.5×) is intentionally NOT routed through this — enrichment z is
-  # already a standardised quantity, so it uses a fixed Tukey fence on a
-  # different scale.
+  # Global outlier z-threshold (the Plot tab's former slider). Default 3.0, range 0.5–10, step 0.5; feeds
+  # `flag_outliers(threshold = …)` for every z-score site.
   outlier_z_rv <- reactiveVal(3.0)
 
   observeEvent(input$sidebar_outlier_z, {
     val <- suppressWarnings(as.numeric(input$sidebar_outlier_z))
-    if (is.finite(val) && !isTRUE(all.equal(val, outlier_z_rv()))) {
-      outlier_z_rv(val)
-      updateSliderInput(session, "spatial_outlier_z", value = val)
-    }
-  }, ignoreInit = TRUE)
-
-
-  observeEvent(input$spatial_outlier_z, {
-    val <- suppressWarnings(as.numeric(input$spatial_outlier_z))
-    if (is.finite(val) && !isTRUE(all.equal(val, outlier_z_rv()))) {
-      outlier_z_rv(val)
-      updateSliderInput(session, "sidebar_outlier_z", value = val)
-    }
+    if (is.finite(val) && !isTRUE(all.equal(val, outlier_z_rv()))) outlier_z_rv(val)
   }, ignoreInit = TRUE)
 
   outlier_z_global <- reactive({
@@ -563,12 +667,15 @@ server <- function(input, output, session) {
   # Plot module: returns list(raw_df, raw_df_prezero, summary_df, get_selection_description)
   plot_returns <- plot_server("plot", prepared, selected_islet, active_tab, active_donor_colors,
                               remove_outliers = remove_outliers_global,
-                              outlier_threshold = outlier_z_global)
+                              outlier_threshold = outlier_z_global,
+                              palette = active_palette, macrophage_markers = macrophage_markers,
+                              phenotype_palette_name = palette_name)
 
   # Trajectory module
-  trajectory_server("traj", prepared, selected_islet, forced_image, active_tab, active_donor_colors,
+  trajectory_server("traj", prepared_all, selected_islet, forced_image, active_tab, active_donor_colors,
                     remove_outliers = remove_outliers_global,
-                    outlier_threshold = outlier_z_global)
+                    outlier_threshold = outlier_z_global, macrophage_markers = macrophage_markers,
+                    phenotype_palette_name = palette_name)
 
   # Viewer module
   viewer_server("viewer", forced_image, reactive(input$tabs))
@@ -593,9 +700,10 @@ server <- function(input, output, session) {
   }
 
   # Spatial Neighborhood module
+  # Its two UMAPs are linked plots like the Plot and Trajectory tabs' (owner, 2026-10-21), so it shares the selection.
   spatial_server("spatial", prepared, active_palette, active_donor_colors,
-                 remove_outliers = remove_outliers_global,
-                 outlier_threshold = outlier_z_global)
+                 selected_islet = selected_islet, active_tab = active_tab, macrophage_markers = macrophage_markers,
+                 phenotype_palette_name = palette_name, prepared_all = prepared_all)
 
   # Inflammation module — cohort-level edgeR abundance + infiltration score.
   # Reads the cell-distance artifact through spatial_helpers.R (Parquet/DuckDB
@@ -623,17 +731,22 @@ server <- function(input, output, session) {
     if (show_cells) {
       cells <- load_islet_cells(info$case_id, info$islet_key)
       if (!is.null(cells)) {
+        cells$phenotype <- phenotype_collapse(cells$phenotype, macrophage_markers())
         color_by <- input$drilldown_color_by %||% "phenotype"
+        if (!islet_valid_scalar_choice(color_by, colnames(cells),
+                                       "drilldown_color_invalid")) {
+          color_by <- "phenotype"
+        }
         show_peri_cells <- if (!is.null(input$drilldown_show_peri)) input$drilldown_show_peri else TRUE
         return(tryCatch(
           render_islet_drilldown_plot(info, cells, color_by = color_by, show_peri = show_peri_cells,
                                       show_peri_boundary = show_peri_bd, show_structures = show_structs,
                                       palette = active_palette()),
           error = function(e) {
-            cat("[DRILLDOWN ERROR]", conditionMessage(e), "\n")
+            islet_log_event("drilldown_render_failed")
             ggplot2::ggplot() +
               ggplot2::annotate("text", x = 0.5, y = 0.5,
-                                label = paste("Render error:", conditionMessage(e)),
+                                label = "Unable to render this view.",
                                 size = ISLET_ANNOTATE_SIZE, color = "red") +
               ggplot2::theme_void() + ggplot2::xlim(0, 1) + ggplot2::ylim(0, 1)
           }
@@ -645,16 +758,16 @@ server <- function(input, output, session) {
       render_islet_segmentation_plot(info, show_peri_boundary = show_peri_bd,
                                       show_structures = show_structs),
       error = function(e) {
-        cat("[SEGMENTATION ERROR]", conditionMessage(e), "\n")
+        islet_log_event("segmentation_render_failed")
         ggplot2::ggplot() +
           ggplot2::annotate("text", x = 0.5, y = 0.5,
-                            label = paste("Render error:", conditionMessage(e)),
+                            label = "Unable to render this view.",
                             size = ISLET_ANNOTATE_SIZE, color = "red") +
           ggplot2::theme_void() + ggplot2::xlim(0, 1) + ggplot2::ylim(0, 1)
       }
     )
   })
-  output$islet_segmentation_view <- renderPlot({ islet_segmentation_view_plot() })
+  output$islet_segmentation_view <- renderPlot({ islet_segmentation_view_plot() }, bg = "transparent")
   output$dl_islet_segmentation_view <- downloadHandler(
     filename = function() {
       info <- selected_islet()
@@ -663,7 +776,7 @@ server <- function(input, output, session) {
     },
     content = function(file) {
       p <- islet_segmentation_view_plot(); if (is.null(p)) return()
-      ggplot2::ggsave(file, plot = p,
+      islet_ggsave(file, plot = p,
                       width = ISLET_PNG_DIMS$width, height = ISLET_PNG_DIMS$height,
                       dpi = ISLET_PNG_DIMS$dpi, units = ISLET_PNG_DIMS$units)
     }
@@ -678,9 +791,10 @@ server <- function(input, output, session) {
     if (!show_peri && "cell_region" %in% colnames(cells)) {
       cells <- cells[cells$cell_region == "core", , drop = FALSE]
     }
+    cells$phenotype <- phenotype_collapse(cells$phenotype, macrophage_markers())
     tryCatch(render_drilldown_summary(cells, palette = active_palette()), error = function(e) NULL)
   })
-  output$islet_drilldown_summary <- renderPlot({ islet_drilldown_summary_plot() })
+  output$islet_drilldown_summary <- renderPlot({ islet_drilldown_summary_plot() }, bg = "transparent")
   output$dl_islet_drilldown_summary <- downloadHandler(
     filename = function() {
       info <- selected_islet()
@@ -689,40 +803,11 @@ server <- function(input, output, session) {
     },
     content = function(file) {
       p <- islet_drilldown_summary_plot(); if (is.null(p)) return()
-      ggplot2::ggsave(file, plot = p,
+      islet_ggsave(file, plot = p,
                       width = ISLET_PNG_DIMS$width, height = ISLET_PNG_DIMS$height,
                       dpi = ISLET_PNG_DIMS$dpi, units = ISLET_PNG_DIMS$units)
     }
   )
-
-  # ---- Marker-rule legend for the phenotypes present in the selected islet ----
-  output$islet_drilldown_rules <- renderUI({
-    req(selected_islet())
-    info <- selected_islet()
-    cells <- load_islet_cells(info$case_id, info$islet_key)
-    req(cells, "phenotype" %in% colnames(cells))
-    present <- sort(unique(as.character(cells$phenotype)))
-    if (length(present) == 0) return(NULL)
-    pal <- active_palette()
-    rows <- lapply(present, function(nm) {
-      colour <- if (!is.null(pal) && nm %in% names(pal)) pal[[nm]] else "#CCCCCC"
-      rule_html <- format_phenotype_rule(nm, "html")
-      tags$div(
-        style = "display: flex; align-items: flex-start; gap: 8px; padding: 4px 0; border-bottom: 1px solid #eef0f3;",
-        tags$span(style = sprintf("display:inline-block; width:12px; height:12px; min-width:12px; margin-top:4px; background:%s; border:1px solid #888; border-radius:2px;", colour)),
-        tags$div(
-          tags$div(style = "font-weight:600; color:#333; font-size:13px;", nm),
-          tags$div(style = "font-size:12px; color:#444; line-height:1.35;", rule_html)
-        )
-      )
-    })
-    tags$details(
-      style = "margin-top: 10px; padding: 8px 10px; background:#fafbfd; border:1px solid #e2e8f0; border-radius: 4px; font-size: 13px;",
-      tags$summary(style = "cursor: pointer; font-weight: 600; color: #4477AA;",
-                   "Marker rules for phenotypes in this islet"),
-      tags$div(style = "margin-top: 8px;", rows)
-    )
-  })
 
   output$islet_drilldown_table <- renderTable({
     req(selected_islet())
