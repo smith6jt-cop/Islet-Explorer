@@ -13,7 +13,7 @@ const PHENOTYPE_DISPLAY = {'Beta cell': 'Endocrine Beta', 'Alpha cell': 'Endocri
   'T cell': 'T Cell', 'B cell': 'B Cell', 'CD8 T cell': 'T Cell CD8+', 'CD4 T cell': 'T Cell CD4+',
   'All endocrine cells': 'Endocrine (all)', 'All T cells': 'T Cell (all)', 'All macrophages': 'Macrophage (all)'};
 const phenotypeText = label => (PHENOTYPE_DISPLAY[label] ?? label)
-  .replace(/^(CD68[+-]CD163[+-])Macrophage_(LGALS3[+-]CD4[+-])$/, 'Macrophage $1$2')
+  .replace(/^(?:CD68[+-]CD163[+-])?Macrophage_LGALS3([+-])(?:CD4[+-])?$/, 'Macrophage Gal3$1')
   .replace(/\+/g, '⁺').replace(/([A-Za-z0-9])-(?=$|[ A-Z])/g, '$1⁻');
 const arg = name => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : null;
 const url = arg('--url') || 'http://127.0.0.1:3840/islet-explorer/';

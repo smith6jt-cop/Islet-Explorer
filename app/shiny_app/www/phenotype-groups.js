@@ -39,6 +39,13 @@ $(document).on('click', '.pheno-group-toggle', function () {
   updateMacrophageToggles(group);
 });
 
+// Macrophage marker checkboxes: report real clicks only, as <group id>_user (see bind_macrophage_marker_inputs()).
+$(document).on('click', '.pheno-mac-markers input:checkbox', function () {
+  var group = $(this).closest('.shiny-input-checkboxgroup');
+  var values = group.find('input:checkbox:checked').map(function () { return this.value; }).get();
+  Shiny.setInputValue(group.attr('id') + '_user', values, { priority: 'event' });
+});
+
 $(document).on('change', '.pheno-group-checkboxes input:checkbox', function () {
   updateMacrophageToggles($(this).closest('.pheno-group-checkboxes'));
 });
