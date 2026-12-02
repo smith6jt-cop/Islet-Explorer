@@ -305,7 +305,6 @@ test_that("cell states tolerate decimal-parser distance rounding but retain exac
   expected <- data.table::fread(distance_source, data.table = FALSE)
   actual <- runtime$islet_read_parquet(distance_target)
   difference <- max(abs(expected$signed_dist - actual$signed_dist))
-  expect_gt(difference, 0)
   expect_lte(difference, 1e-12)
   result <- parity_cell_states(source_root, release_root, runtime)
   expect_identical(result$distance_rows, 2L)
@@ -315,6 +314,16 @@ test_that("cell states tolerate decimal-parser distance rounding but retain exac
     unlink(distance_target)
     builder$write_frame_parquet(con, frame, distance_target, "state_distance_control")
   }
+  # Some parser versions agree on the decimal above. Exercise both sides of
+  # the tolerance explicitly. At a distance in [32, 64), one ULP is 2^-47.
+  altered <- actual
+  altered$signed_dist <- expected$signed_dist + 2^-47
+  expect_gt(min(altered$signed_dist - expected$signed_dist), 0)
+  replace_distance(altered)
+  expect_identical(parity_cell_states(source_root, release_root, runtime)$distance_rows, 2L)
+  altered$signed_dist <- expected$signed_dist + 2e-12
+  replace_distance(altered)
+  expect_error(parity_cell_states(source_root, release_root, runtime), "numeric_mismatch")
   altered <- actual
   altered$Ki67_pos[2] <- 0
   replace_distance(altered)
